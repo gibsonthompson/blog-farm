@@ -208,7 +208,7 @@ export function classifyPost(post, current, previous = null) {
   }
 
   // Winner
-  if (pos <= 5 && clicks >= 10 && ctr >= expCtr * 0.6)
+  if (pos <= 8 && clicks >= 5 && ctr >= expCtr * 0.6)
     return { tier: 'winner', reason: `Pos ${pos}, ${clicks} clicks, ${ctr}% CTR` };
 
   // Underperformer (good rank, bad CTR)
@@ -265,9 +265,11 @@ export async function dailyPerformanceSnapshot(businessId) {
   try { previous = buildPerfMap(await fetchPagePerformanceRange(siteUrl, 32, 59)); }
   catch { /* non-critical — first run won't have previous data */ }
 
+  // Retired posts (removed or redirected in a cleanup) are no longer live, so skip them.
   const { data: posts } = await supabase.from('blog_existing_posts')
     .select('id, url, slug, title, primary_keyword, category, publish_date')
-    .eq('business_id', businessId);
+    .eq('business_id', businessId)
+    .or('status.is.null,status.neq.retired');
   if (!posts?.length) return { snapshots: 0, message: 'No posts' };
 
   const snapshots = [];
@@ -358,30 +360,62 @@ export async function dailyPerformanceSnapshot(businessId) {
  * Call weekly after 10+ published posts with 30+ days of data.
  */
 export async function analyzeWinningPatterns(businessId) {
-  // Try RPC first, fall back to direct query (RPC may not exist yet)
-  let perf = null;
-  try {
-    const { data } = await supabase.rpc('latest_performance_per_post', { biz_id: businessId });
-    perf = data;
-  } catch {
-    // RPC doesn't exist — fall back to direct query
-  }
+  // Performance snapshots are keyed by blog_existing_posts.id (every live post, hand-built
+  // or farm-made). Content attributes are keyed by blog_generated_posts.id and only exist
+  // for farm posts. The old version mixed the two id spaces and read every business at
+  // once, so it never found a match. This version stays inside one business, links the
+  // two tables by slug, and computes attributes on the fly for hand-built posts.
+  const { data: livePosts } = await supabase.from('blog_existing_posts')
+    .select('id, slug, title, primary_keyword, publish_date, html_content')
+    .eq('business_id', businessId)
+    .or('status.is.null,status.neq.retired');
+  if (!livePosts?.length) return { error: 'No posts', patterns: null };
+  const liveIds = livePosts.map(p => p.id);
 
-  if (!perf) {
-    const today = fmtDate(new Date());
-    const { data } = await supabase.from('blog_post_performance')
-      .select('post_id, performance_tier, clicks_28d, ctr_28d, position_28d')
-      .eq('snapshot_date', today);
-    perf = data;
-  }
+  // Latest snapshot per post for this business only.
+  const { data: latestRow } = await supabase.from('blog_post_performance')
+    .select('snapshot_date').in('post_id', liveIds)
+    .order('snapshot_date', { ascending: false }).limit(1).maybeSingle();
+  if (!latestRow) return { error: 'No performance data', patterns: null };
+  const { data: perf } = await supabase.from('blog_post_performance')
+    .select('post_id, performance_tier, clicks_28d, impressions_28d, ctr_28d, position_28d')
+    .in('post_id', liveIds).eq('snapshot_date', latestRow.snapshot_date);
   if (!perf?.length) return { error: 'No performance data', patterns: null };
 
-  const { data: attrs } = await supabase.from('blog_post_attributes').select('*');
-  if (!attrs?.length) return { error: 'No attributes tracked', patterns: null };
+  const { data: generated } = await supabase.from('blog_generated_posts')
+    .select('id, slug').eq('business_id', businessId);
+  const genIdBySlug = new Map((generated || []).map(g => [g.slug, g.id]));
+  const genIds = (generated || []).map(g => g.id);
+  const { data: storedAttrs } = genIds.length
+    ? await supabase.from('blog_post_attributes').select('*').in('post_id', genIds)
+    : { data: [] };
+  const attrByGenId = new Map((storedAttrs || []).map(a => [a.post_id, a]));
 
-  const attrMap = new Map(attrs.map(a => [a.post_id, a]));
-  const winners = perf.filter(p => p.performance_tier === 'winner').map(w => attrMap.get(w.post_id)).filter(Boolean);
-  const losers = perf.filter(p => ['dead','underperformer','declining'].includes(p.performance_tier)).map(l => attrMap.get(l.post_id)).filter(Boolean);
+  const attrFor = (live) => {
+    const genId = genIdBySlug.get(live.slug);
+    const stored = genId ? attrByGenId.get(genId) : null;
+    if (stored) return { ...stored, is_farm_post: true };
+    if (!live.html_content) return null;
+    try {
+      return { ...extractContentAttributes(live.html_content, { title: live.title, primary_keyword: live.primary_keyword }, null), is_farm_post: !!genId };
+    } catch { return null; }
+  };
+  const liveById = new Map(livePosts.map(p => [p.id, p]));
+
+  // Small sites rarely reach 10 clicks on any post, so "winner" is relative:
+  // the posts that actually earn clicks here (3+ in 28 days, top quarter by clicks).
+  const clickCounts = perf.map(p => p.clicks_28d || 0).sort((a, b) => b - a);
+  const topQuarterCut = clickCounts[Math.max(0, Math.floor(clickCounts.length * 0.25) - 1)] || 0;
+  const winnerCut = Math.max(3, topQuarterCut);
+  const ageDays = (d) => d ? Math.floor((Date.now() - new Date(d).getTime()) / 86400000) : 999;
+
+  const winners = perf
+    .filter(p => p.performance_tier === 'winner' || (p.clicks_28d || 0) >= winnerCut)
+    .map(p => attrFor(liveById.get(p.post_id))).filter(Boolean);
+  const losers = perf
+    .filter(p => ['dead', 'underperformer', 'declining', 'unindexed'].includes(p.performance_tier) && (p.clicks_28d || 0) === 0)
+    .filter(p => ageDays(liveById.get(p.post_id)?.publish_date) > 60)
+    .map(p => attrFor(liveById.get(p.post_id))).filter(Boolean);
 
   if (winners.length < 2 || losers.length < 2)
     return { error: `Need more data: ${winners.length} winners, ${losers.length} losers`, patterns: null };
@@ -410,10 +444,14 @@ export async function analyzeWinningPatterns(businessId) {
     avg_winner_title_len: avg(winners.map(a => a.title_length || 0)),
     avg_winner_qc: avg(winners.map(a => a.qc_overall).filter(Boolean)),
     avg_loser_qc: avg(losers.map(a => a.qc_overall).filter(Boolean)),
+    winner_farm_pct: pct(winners, a => a.is_farm_post),
+    loser_farm_pct: pct(losers, a => a.is_farm_post),
     recommendations: [],
   };
 
   // Generate recommendations from pattern deltas
+  if (patterns.loser_farm_pct > patterns.winner_farm_pct + 20)
+    patterns.recommendations.push(`Hand-built posts outperform farm posts: ${patterns.winner_farm_pct}% of winners are farm posts vs ${patterns.loser_farm_pct}% of dead posts. Favor depth and first-hand detail over volume.`);
   if (patterns.winner_table_pct > patterns.loser_table_pct + 20)
     patterns.recommendations.push(`Comparison tables: ${patterns.winner_table_pct}% winners vs ${patterns.loser_table_pct}% losers`);
   if (patterns.avg_winner_links > patterns.avg_loser_links + 1)
