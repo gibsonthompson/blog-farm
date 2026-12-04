@@ -70,6 +70,16 @@ export async function GET(request) {
       return NextResponse.json({ error: `Business "${businessSlug}" not found` }, { status: 404 });
     }
 
+    // Kill switch. A business switched off in blog_businesses (active = false)
+    // must do nothing at all: no publishing, no drafts, no new topics. Before
+    // this check existed, "paused" businesses kept running on the cron.
+    if (biz.active === false) {
+      cronLog.result = 'paused';
+      log.result = 'paused';
+      await logCronInvocation(cronLog);
+      return NextResponse.json({ success: true, ...log });
+    }
+
     // ── PRIORITY 1: Publish approved post ──
     const { data: approved } = await supabase
       .from('blog_generated_posts')
@@ -200,7 +210,9 @@ async function runPhase1(biz, businessSlug, log, startTime) {
     .from('blog_generated_posts').select('id, status')
     .eq('business_id', biz.id).eq('slug', baseSlug);
   if (existing?.length) {
-    const live = existing.filter(r => ['published', 'approved', 'draft'].includes(r.status));
+    // A retired post was taken down on purpose. Treat its slug as taken so the
+    // autopilot can never delete it and write the same post again.
+    const live = existing.filter(r => ['published', 'approved', 'draft', 'retired'].includes(r.status));
     if (live.length) {
       log.result = 'slug_exists';
       log.steps.push({ step: 'create', error: `Slug "${baseSlug}" already in use` });
