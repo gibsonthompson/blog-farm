@@ -63,7 +63,12 @@ const BANNED_PHRASES = [
   'comprehensive guide to', 'the ultimate guide',
 ];
 
-export function validateNextjsPost(html, metadata = {}) {
+export function validateNextjsPost(html, metadata = {}, biz = null) {
+  // VoiceAI Connect ground-truth checks (pricing, tier names, CallBird leaks,
+  // competitor links) only apply to VAC. Every other business gets the general
+  // quality checks only. No biz passed = legacy VAC caller.
+  const isVac = !biz || biz.slug === 'voiceai-connect';
+  const ownDomain = (biz?.domain || VAC.domain).replace(/^www\./, '');
   const errors = [];
   const warnings = [];
   const text = stripHtml(html);
@@ -88,7 +93,7 @@ export function validateNextjsPost(html, metadata = {}) {
   // So this is a WARNING, never a blocking error: we keep the signal without the
   // deadlock. The strategy still requests citations and research still gathers them
   // when it can.
-  const citations = countExternalCitations(html);
+  const citations = countExternalCitations(html, ownDomain);
   if (citations === 0) warnings.push('No external citations -- research returned no linkable sources for this topic (post still publishable)');
   else if (citations < MIN_CITATIONS) warnings.push(`Only ${citations} external citation -- target ${MIN_CITATIONS} to 3`);
 
@@ -107,6 +112,7 @@ export function validateNextjsPost(html, metadata = {}) {
   if (density > KW_DENSITY_MAX) errors.push(`Keyword stuffing: "${kw}" at ${(density * 100).toFixed(1)}% density (max ${(KW_DENSITY_MAX * 100)}%)`);
 
   // ═══ VOICEAI CONNECT GROUND TRUTH ═══
+  if (isVac) {
 
   // Author (from metadata -- the fragment does not carry the byline; the layout does)
   const metaAuthor = typeof metadata.author === 'string' ? metadata.author : metadata.author?.name;
@@ -196,6 +202,8 @@ export function validateNextjsPost(html, metadata = {}) {
     }
   }
 
+  }
+
   // AI slop (warning)
   for (const phrase of BANNED_PHRASES) {
     if (textLower.includes(phrase)) warnings.push(`AI slop phrase: "${phrase}"`);
@@ -245,11 +253,11 @@ function countQuotes(html) {
   return n;
 }
 
-function countExternalCitations(html) {
+function countExternalCitations(html, ownDomain = VAC.domain) {
   const links = [...String(html || '').matchAll(/href\s*=\s*["']([^"']+)["']/gi)].map(m => m[1]);
   const ext = links.filter(h => {
     if (!/^https?:\/\//i.test(h)) return false;
-    try { return !new URL(h).host.includes(VAC.domain); } catch { return false; }
+    try { return !new URL(h).host.includes(ownDomain); } catch { return false; }
   });
   return new Set(ext).size;
 }

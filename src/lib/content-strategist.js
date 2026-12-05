@@ -1,6 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import supabase from './supabase.js';
 import { loadBusinessContext } from './claude.js';
+import { MODELS } from '@/lib/models.js';
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
@@ -297,7 +298,7 @@ export async function recommendNextPosts(businessSlug, count = 5) {
   }
 
   const response = await anthropic.messages.create({
-    model: 'claude-sonnet-4-6',
+    model: MODELS.STRATEGY,
     max_tokens: 4000,
     tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }],
     messages: [{
@@ -515,7 +516,7 @@ export async function generateContentPlan(businessSlug, count = 12, opts = {}) {
   }
 
   const response = await anthropic.messages.create({
-    model: 'claude-sonnet-4-6',
+    model: MODELS.STRATEGY,
     max_tokens: 5000,
     tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 4 }],
     messages: [{

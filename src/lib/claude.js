@@ -1,6 +1,8 @@
 import Anthropic from '@anthropic-ai/sdk';
 import supabase from './supabase.js';
 import { getWinningPatternsForPrompt } from './performance.js';
+import { MODELS, WEB_SEARCH_TOOL, thinking, responseText, parseJsonReply } from './models.js';
+import { getKnowledge, knowledgeBlock } from './knowledge.js';
 import {
   CALLBIRD_BLOG_CSS,
   CALLBIRD_NAV_HTML,
@@ -11,527 +13,381 @@ import {
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
-const CONTENT_FRAMEWORKS = `
-Choose the ONE framework that best fits the topic and research. Variety is critical.
-
-A — "The Hidden Cost": The cost of NOT solving the problem. Hook with what the problem costs. Walk through the math. Show ROI of the solution.
-B — "The Definitive Comparison": Quick verdict first. Fair feature breakdown. "Choose X if..." endings.
-C — "The Industry Insider": Open with vivid industry scenario. Use industry terminology throughout.
-D — "The Data Story": Lead with surprising statistic. Build narrative around data.
-E — "The Step-by-Step Transformation": Before/after contrast. Each step standalone-valuable.
-F — "The Myth Buster": Debunk misconceptions with evidence. Natural information gain.
-G — "The Decision Framework": Scoring rubric or decision tree readers bookmark.
-H — "The Expert Roundup": 5-8 key questions, each answer AEO-optimized.
-`;
-
-// ─────────────────────────────────────────────────────────
-//  STEP 1: RESEARCH (~15s)
-//  Now accepts business context for multi-tenant research
-// ─────────────────────────────────────────────────────────
-
-export async function runResearch(targetKeyword, postType, biz = null, brandKit = null) {
-  // Build business context string from brand kit (or fall back to CallBird defaults)
-  const companyName = brandKit?.company_description?.split(' is ')[0] || biz?.name || 'CallBird AI';
-  const domain = biz?.domain || 'callbirdai.com';
-  const pricingSummary = brandKit?.pricing_info || '$99-$499/mo';
-  const audienceContext = brandKit?.target_audience?.substring(0, 200) || 'Small business owners';
-
-  const response = await anthropic.messages.create({
-    model: 'claude-sonnet-4-6',
-    max_tokens: 3000,
-    tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 5 }],
-    messages: [{
-      role: 'user',
-      content: `You are researching "${targetKeyword}" to write a blog post (${postType}) for ${domain}.
-
-COMPANY: ${companyName}
-AUDIENCE: ${audienceContext}
-PRICING: ${pricingSummary}
-
-PERFORM THESE SEARCHES IN ORDER:
-1. Search "${targetKeyword}" — analyze top 3-5 results for structure and gaps
-2. Search for statistics related to the topic (current year data preferred)
-3. Search for a second set of supporting statistics or industry benchmarks
-
-YOUR TWO JOBS:
-JOB 1: Find the content gap — what do the top results NOT cover well?
-JOB 2: Find REAL statistics from REAL sources. Every stat you return must include the source name and be something you actually found in search results. Do NOT invent statistics.
-
-ANALYZE EACH TOP RESULT FOR:
-1. What structure do they use? (so we can deliberately use a DIFFERENT structure)
-2. What claims do they make without evidence? (we can do better with real sources)
-3. What questions would a reader still have? (we answer those)
-4. What industry-specific detail do they skip?
-
-BUSINESS CONTEXT: ${companyName} is our product/platform. Angles must position the solution positively.
-
-Return JSON:
-{
-  "top_results_summary": "What the top 3 results cover and their SPECIFIC weaknesses",
-  "top_results_structure": "The common structure they all follow (so we can avoid it)",
-  "content_gaps": ["Specific questions/angles they leave unanswered"],
-  "unique_angle": "The ONE thesis that makes our post worth reading after someone has already read the top results",
-  "hook": "Opening that immediately signals this post is DIFFERENT",
-  "verified_statistics": [
-    {"stat": "the actual statistic", "source": "organization or publication name", "source_url": "the exact URL where you found this stat", "context": "what it means for our topic"},
-    {"stat": "another real stat", "source": "source name", "source_url": "exact URL", "context": "relevance"}
-  ],
-  "external_urls": [
-    {"url": "https://exact-url-from-search.com/page", "title": "Page title", "why_useful": "Why this is worth linking to from the blog post"}
-  ],
-  "questions_people_ask": ["Questions from PAA boxes or search suggestions"],
-  "recommended_framework": "A/B/C/D/E/F/G/H",
-  "framework_reasoning": "Why this framework DIFFERS from what's ranking",
-  "suggested_sections": ["Section ideas that NO competing post has"],
-  "competitor_claims_to_verify": ["Claims competitors make without evidence"]
-}
-
-CRITICAL: The "verified_statistics" array must ONLY contain stats you actually found in search results. Include the source name AND the exact URL where you found each stat. If you only found 2 real stats, return 2 — do NOT pad with invented numbers. Empty array is better than fake data.
-
-CRITICAL: The "external_urls" array should contain 3-5 authoritative, non-competing URLs you found during research that would be valuable to link from the blog post. These are the ONLY external links the writer is allowed to use. Include government sites, industry associations, major publications, and competitor informational pages. Include the exact URL as it appeared in search results.
-
-Frameworks: A=Hidden Cost, B=Comparison, C=Industry Insider, D=Data Story, E=Step-by-Step, F=Myth Buster, G=Decision Framework, H=Expert Roundup.
-
-ONLY valid JSON. No fences.`
-    }],
-  });
-
-  // Web search responses have multiple text blocks: intermediate commentary + final JSON
-  // Extract only the JSON from the last text block, or find JSON anywhere in the output
-  const textBlocks = response.content.filter(b => b.type === 'text');
-  
-  // Try each text block from last to first — the JSON is usually in the final block
-  for (let i = textBlocks.length - 1; i >= 0; i--) {
-    const blockText = textBlocks[i].text.trim().replace(/```json\n?|```/g, '').trim();
-    // Try to find a JSON object in this block
-    const jsonMatch = blockText.match(/\{[\s\S]*\}/);
-    if (jsonMatch) {
-      try {
-        const parsed = JSON.parse(jsonMatch[0]);
-        // Validate it has expected fields
-        if (parsed.unique_angle || parsed.verified_statistics || parsed.content_gaps) {
-          return parsed;
-        }
-      } catch { /* not valid JSON, try next block */ }
-    }
-  }
-
-  // Fallback: join all text and try to parse
-  const allText = textBlocks.map(b => b.text).join('\n').trim().replace(/```json\n?|```/g, '').trim();
-  const jsonMatch = allText.match(/\{[\s\S]*\}/);
-  if (jsonMatch) {
-    try {
-      return JSON.parse(jsonMatch[0]);
-    } catch { /* fall through to default */ }
-  }
-
-  console.warn(`[blog-farm] Research JSON parsing failed. Raw text blocks: ${textBlocks.length}, total chars: ${allText.length}`);
-  return {
-    top_results_summary: 'Parsing failed — using training knowledge.',
-    content_gaps: [], unique_angle: `Fresh perspective on ${targetKeyword}`,
-    hook: null, verified_statistics: [], external_urls: [], questions_people_ask: [],
-    recommended_framework: postType === 'comparison' ? 'B' : postType === 'industry' ? 'C' : 'E',
-    framework_reasoning: 'Default', suggested_sections: [], competitor_claims_to_verify: [],
-  };
-}
+/*
+ * WHY THESE PROMPTS LOOK THE WAY THEY DO (Dec 2026 rebuild)
+ *
+ * Search Console showed the hand-built posts earning nearly all the clicks while
+ * the farm's posts earned almost none. The old prompts were a long SEO checklist
+ * (forced question headings, "price in the first 200 words", stat quotas, stat
+ * boxes) and every post came out the same shape. Google treats that pattern as
+ * scaled content.
+ *
+ * The rebuild writes like the hand-built posts that win: one reader, one real
+ * question, a straight answer early, specific numbers that are true, tables and
+ * steps where they genuinely help, and no filler. Product facts come from the
+ * business's live knowledge source (for VoiceAI Connect, the Support Brain), and
+ * Gibson's own review notes on past drafts are fed back in so the writer learns
+ * what he approves and what he sends back.
+ */
 
 // ─────────────────────────────────────────────────────────
-//  STEP 2: WRITE CONTENT (~20s)
-//  Fully multi-tenant — all references from brand kit
+//  AUTHOR
 // ─────────────────────────────────────────────────────────
 
-export async function writeContent(brandKit, existingPosts, research, postType, targetKeyword, notes, referencePosts = [], biz = null) {
-  const publishMode = biz?.publish_mode || 'static';
-  const domain = biz?.domain || 'callbirdai.com';
-  const companyName = biz?.name || 'CallBird AI';
-  const phone = biz?.phone;
-  const trialUrl = brandKit?.cta_templates?.[0]?.split('→')?.[1]?.trim() || `/signup`;
-
-  // Extract author from content_strategy
-  // Handles: "Author is ALWAYS Jacob Brewer, Founder & CEO" (person)
-  //          "Author is the ORGANIZATION Reliable Solutions Atlanta" (org)
-  // Falls back to "Gibson Thompson" for CallBird/VoiceAI Connect
-  let authorName = 'Gibson Thompson';
-  let authorTitle = 'Founder';
-  let authorIsOrg = false;
+export function authorFor(brandKit, companyName) {
+  let name = 'Gibson Thompson';
+  let title = 'Founder';
+  let isOrg = false;
   const strategy = brandKit?.content_strategy || '';
   const orgMatch = strategy.match(/Author is the ORGANIZATION\s+([^,.\n]+)/i);
   const personMatch = strategy.match(/Author is ALWAYS\s+([^,.\n]+)/i);
   if (orgMatch) {
-    authorName = orgMatch[1].trim();
-    authorTitle = '';
-    authorIsOrg = true;
+    name = orgMatch[1].trim(); title = ''; isOrg = true;
   } else if (personMatch) {
-    authorName = personMatch[1].trim();
-    const titleMatch = strategy.match(/Author is ALWAYS\s+[^,]+,\s*([^.\n]+)/i);
-    if (titleMatch) authorTitle = titleMatch[1].trim();
+    name = personMatch[1].trim();
+    const t = strategy.match(/Author is ALWAYS\s+[^,]+,\s*([^.\n]+)/i);
+    if (t) title = t[1].trim();
   }
+  return { name, title, isOrg, companyName };
+}
 
-  // Internal link format depends on publish mode
-  const linkPrefix = publishMode === 'nextjs' ? '/blog/' : 'blog-';
-  const linkSuffix = publishMode === 'nextjs' ? '' : '.html';
-  const serviceBaseUrl = publishMode === 'nextjs' ? '' : `https://${domain}`;
+// ─────────────────────────────────────────────────────────
+//  REVIEW FEEDBACK (what Gibson approved / sent back)
+// ─────────────────────────────────────────────────────────
 
-  const existingList = existingPosts
-    .map(p => `- "${p.title}" → ${linkPrefix}${p.slug}${linkSuffix}`)
-    .join('\n');
+export async function loadReviewFeedback(businessId, limit = 12) {
+  const { data } = await supabase
+    .from('blog_generated_posts')
+    .select('title, status, review_notes, reviewed_at')
+    .eq('business_id', businessId)
+    .not('review_notes', 'is', null)
+    .neq('status', 'archived')
+    .order('reviewed_at', { ascending: false, nullsFirst: false })
+    .limit(limit);
+  const rows = (data || []).filter(r => (r.review_notes || '').trim());
+  if (!rows.length) return '';
+  const lines = rows.map(r => {
+    const verdict = r.status === 'rejected' ? 'REJECTED' : r.status === 'published' ? 'APPROVED AFTER CHANGES' : 'SENT BACK';
+    return `- ${verdict}: "${r.title}" -> ${String(r.review_notes).trim().replace(/\s+/g, ' ').slice(0, 400)}`;
+  });
+  return `<owner_feedback>
+The owner reviews every post before it goes live. These are his notes on recent drafts. Treat them as standing instructions: do not repeat what he rejected or sent back.
+${lines.join('\n')}
+</owner_feedback>`;
+}
 
-  const linkTargets = JSON.stringify(brandKit.internal_link_targets || [], null, 2);
+// ─────────────────────────────────────────────────────────
+//  STEP 1: RESEARCH (web search)
+// ─────────────────────────────────────────────────────────
 
-  // Load winning patterns from GSC data
-  let performanceInsights = '';
-  try {
-    const patterns = await getWinningPatternsForPrompt(brandKit.business_id);
-    if (patterns) {
-      performanceInsights = `<performance_insights>\n${patterns}\n\nApply these insights. They come from real GSC data about what works on YOUR site.\n</performance_insights>`;
-    }
-  } catch { /* GSC not connected yet */ }
+export async function runResearch(targetKeyword, postType, biz = null, brandKit = null, notes = '') {
+  const companyName = biz?.name || 'the company';
+  const domain = biz?.domain || '';
+  const audience = (brandKit?.target_audience || 'the business\'s customers').slice(0, 400);
 
-  // Build post type instructions dynamically
-  const postTypeInstructions = getPostTypeInstructions(postType, companyName);
+  const response = await anthropic.messages.create({
+    model: MODELS.RESEARCH,
+    max_tokens: 4000,
+    tools: [WEB_SEARCH_TOOL],
+    messages: [{
+      role: 'user',
+      content: `You are doing the research for a blog post on ${domain} (${companyName}).
 
-  const roleIntro = authorIsOrg
-    ? `You are writing on behalf of ${authorName}. You write like a team of experts who are obsessed with the specific problem this post addresses — not like a content marketer filling a keyword slot.`
-    : `You are ${authorName}, ${authorTitle} of ${companyName}. You write like a business owner who's obsessed with the specific problem this post addresses — not like a content marketer filling a keyword slot.`;
+Topic / search phrase: "${targetKeyword}"
+Post type: ${postType}
+Reader: ${audience}
+${notes ? `Owner's notes for this post: ${notes}\n` : ''}
+Search the web and work out:
+1. What the person typing this phrase actually wants to know or do (search intent), in one or two sentences.
+2. What the top results already cover, and where they are weak, vague, outdated or wrong.
+3. The concrete questions a reader still has after reading them.
+4. Real, current facts and numbers from credible sources (government, industry bodies, major publications, official docs). Only include a number if you actually saw it in a result, with its source and exact URL.
+5. 2 to 5 credible pages worth linking to (not direct competitors' sales pages).
 
-  const prompt = `<role>${roleIntro} Before writing a single word, ask yourself: "If someone has already read the top 3 Google results for this keyword, what does THIS post tell them that those didn't?" If you can't answer that, you need a different angle.</role>
+Do not research ${companyName}'s own product details; the writer has the official product knowledge.
 
-<audience>${brandKit.target_audience}</audience>
+Return only JSON:
+{
+  "search_intent": "what the searcher wants",
+  "top_results_summary": "what ranks now and its specific weaknesses",
+  "content_gaps": ["questions or angles the top results miss"],
+  "unique_angle": "the one thing this post can do better than what ranks",
+  "reader_questions": ["real questions people ask about this"],
+  "verified_statistics": [{"stat": "", "source": "", "source_url": "", "context": ""}],
+  "external_urls": [{"url": "", "title": "", "why_useful": ""}],
+  "suggested_outline": ["section ideas in a sensible order"]
+}
+An empty array is better than an invented entry.`,
+    }],
+  });
 
-<reader_outcome>After reading this post, the reader should:
-1. Know ONE specific thing they didn't know before — not a vague insight, but a concrete fact, framework, or calculation they can use immediately
-2. Be able to take action TODAY without buying anything — the post must be useful even to readers who never become customers
-3. Feel like this was written by someone who thinks differently about this topic than everyone else online
-4. Want to try ${companyName} because the content proved its value, not because the CTAs were persuasive</reader_outcome>
+  const parsed = parseJsonReply(responseText(response));
+  if (parsed && (parsed.unique_angle || parsed.content_gaps || parsed.verified_statistics)) {
+    parsed.questions_people_ask = parsed.questions_people_ask || parsed.reader_questions || [];
+    return parsed;
+  }
+  console.warn('[blog-farm] research JSON did not parse, continuing without it');
+  return {
+    search_intent: '', top_results_summary: 'Research did not return usable results.',
+    content_gaps: [], unique_angle: '', reader_questions: [], questions_people_ask: [],
+    verified_statistics: [], external_urls: [], suggested_outline: [],
+  };
+}
 
-<information_gain_mandate>
-THIS IS THE MOST IMPORTANT SECTION. READ IT CAREFULLY.
+// ─────────────────────────────────────────────────────────
+//  SHARED PROMPT PIECES
+// ─────────────────────────────────────────────────────────
 
-The #1 reason blog posts fail to rank is they say the same thing as every other post on the topic. Google's algorithms specifically measure "information gain" — what unique value this page adds beyond what already exists in the index.
+function linkFormat(biz) {
+  const nextjs = (biz?.publish_mode || 'static') === 'nextjs';
+  return {
+    prefix: nextjs ? '/blog/' : 'blog-',
+    suffix: nextjs ? '' : '.html',
+    serviceBase: nextjs ? '' : `https://${biz?.domain || ''}`,
+  };
+}
 
-Before writing, use the research findings below to identify the SPECIFIC GAP you're filling. Then structure the ENTIRE post around that gap. Not as one section buried in the middle — as the central thesis of the post.
+function postTypeGuidance(postType, companyName) {
+  const g = {
+    'how-to': 'A practical walkthrough. Numbered steps where order matters, each step something the reader can actually do. Call out the mistakes people make.',
+    'comparison': `An honest comparison. Lead with who each option fits, then a comparison table, then the differences that actually matter. Be fair about other options; make the case for ${companyName} with facts, not adjectives. If you are unsure of a competitor's current price or feature, say it may have changed rather than guessing.`,
+    'cost-analysis': 'Answer "what does it cost" with real numbers and show the math. Use a table for ranges. Explain what moves the price up or down.',
+    'statistics': 'Lead with the most useful numbers, each with its source. Explain what each number means for the reader. No number without a source.',
+    'industry': 'Written for one specific industry. Use its real workflows, terms and situations. Skip anything that would read the same for every industry.',
+    'guide': 'A clear, well-organized answer to the topic. Cover what the reader needs to decide or act, skip background they do not need.',
+    'about': `A clear, factual explanation of what ${companyName} is, who it is for, how it works and what it costs. Plain and specific, easy for a person or an AI assistant to quote.`,
+  };
+  return g[postType] || `Write the post that best answers the topic for this reader. Format: ${postType}.`;
+}
 
-INFORMATION GAIN TEST — your post must pass at least 2 of these:
-□ Does it contain a framework, formula, or methodology the reader hasn't seen elsewhere?
-□ Does it challenge a common assumption about this topic with evidence?
-□ Does it provide industry-specific detail that generic posts skip?
-□ Does it answer a question that the top Google results leave unanswered?
-□ Does it combine two topics that are usually covered separately?
+function companyContext(brandKit, biz, knowledgeText) {
+  const lines = [];
+  if (!knowledgeText) {
+    if (brandKit?.company_description) lines.push(brandKit.company_description);
+    if (brandKit?.pricing_info) lines.push(`Pricing: ${brandKit.pricing_info}`);
+    if ((brandKit?.value_propositions || []).length) lines.push(`What it offers:\n${brandKit.value_propositions.map(v => `- ${v}`).join('\n')}`);
+  } else {
+    lines.push('All product facts, plans and prices: use <product_knowledge> above.');
+  }
+  if (biz?.phone) lines.push(`Phone: ${biz.phone}`);
+  if ((brandKit?.cta_templates || []).length) lines.push(`Calls to action you can adapt:\n${brandKit.cta_templates.map(c => `- ${c}`).join('\n')}`);
+  return lines.join('\n\n');
+}
 
-STRUCTURAL ORIGINALITY — your post must NOT:
-- Follow the same section order as the top Google results
-- Use the same calculation/formula template 3+ times with different numbers swapped in
-- Have more than 3 H2 sections that could be swapped between any two blog posts and no one would notice
-- Read like a product page disguised as a blog post — it must teach something, not just sell
-</information_gain_mandate>
+function styleExamples(referencePosts) {
+  if (!referencePosts?.length) return '';
+  const blocks = referencePosts.slice(0, 3).map((r, i) =>
+    `--- EXAMPLE ${i + 1}: "${r.title}" ---\n${String(r.text_content || '').slice(0, 5000)}\n--- END EXAMPLE ${i + 1} ---`);
+  return `<style_examples>
+These are posts from this site that real readers found useful. Match their voice, directness and level of detail. Do not copy their structure or wording.
+${blocks.join('\n\n')}
+</style_examples>`;
+}
 
-<research_findings>
-Competition: ${research.top_results_summary}
-Structure competitors use (AVOID THIS): ${research.top_results_structure || 'Not analyzed — use a unique structure'}
-Gaps we're filling: ${(research.content_gaps || []).join('; ')}
-Our angle (THIS IS YOUR THESIS): ${research.unique_angle}
-Hook: ${research.hook || 'Develop based on research'}
-Questions people ask: ${(research.questions_people_ask || []).join('; ')}
-Suggested sections (that NO competitor has): ${(research.suggested_sections || []).join('; ')}
+const WRITING_RULES = `<how_to_write>
+Write for one reader with one question. Answer it plainly near the top (the first two or three sentences), then give them what they need to act on it.
 
-VERIFIED STATISTICS (from actual web search — USE THESE, do not invent your own):
-${(research.verified_statistics || []).map(s => `• ${s.stat} (Source: ${s.source}${s.source_url ? `, URL: ${s.source_url}` : ''}) — ${s.context}`).join('\n') || 'No verified statistics found. Use qualitative language ("most businesses," "a significant portion") instead of specific numbers.'}
+- Be specific. Real numbers, real steps, real examples of situations the reader is in. Cut any sentence that would fit in a post about a different topic.
+- Short paragraphs. Use a table when you compare things or list prices or options. Use numbered steps when order matters. Do not force either.
+- Headings should tell the reader what the section answers. Phrase a heading as a question when that is how people would ask it, not by quota.
+- Mention the company where it genuinely helps the reader, usually once in the body and once at the end. The post must be useful to someone who never buys.
+- Plain words. No hype, no "game-changing", no "in today's world", no "let's dive in", no "in conclusion", no paragraph starting with "Moreover", "Furthermore" or "Additionally".
+- Never use the em dash character. Use commas, periods or parentheses.
+- Never invent experience ("I've helped hundreds of businesses"), testimonials, case studies, customer names, survey results or sample sizes.
+- Only cite statistics and sources from the research section, with their links. If you have no source for a number, either show the math from known prices or say it qualitatively.
+- Only link to external URLs listed in the research. Only link internally to slugs in the list provided. No invented links.
+- Use the current year (${new Date().getFullYear()}) only where a date genuinely matters (prices, rules, "best of" lists). Do not put the year in every title.
+</how_to_write>`;
 
-EXTERNAL URLS FROM RESEARCH (use these for outbound links — do NOT invent URLs):
-${(research.external_urls || []).map(u => `• ${u.url} — ${u.title}: ${u.why_useful}`).join('\n') || 'No external URLs found in research. Skip external links rather than fabricating them.'}
-
-STATISTICS RULE — THIS IS NON-NEGOTIABLE:
-You may ONLY use statistics that appear in the verified list above. If a stat isn't listed above, you CANNOT use it in the post. No exceptions. If you need a number and don't have one, use qualitative language. NEVER invent a percentage, sample size, or dollar figure. The verified stats above are all you have — use them well, and supplement with your own calculations based on the real pricing figures in the company context below.
-
-EXTERNAL LINK RULE — THIS IS NON-NEGOTIABLE:
-You may ONLY link to external URLs that appear in the EXTERNAL URLS list above or in the source_url fields of verified statistics. If you want to link to an external page and it's not in the research — DO NOT LINK TO IT. A post with zero external links is better than a post with fabricated URLs.
-
-Your post should be structured around the unique angle above — not around covering the same ground as competitors.
-</research_findings>
-
-${performanceInsights}
-
-<company_context>
-${brandKit.company_description}
-Pricing: ${brandKit.pricing_info}
-${phone ? `Phone: ${phone}` : ''}
-Trial: https://${domain}${trialUrl.startsWith('/') ? trialUrl : '/' + trialUrl}
-
-VALUE PROPOSITIONS:
-${brandKit.value_propositions.map(v => `• ${v}`).join('\n')}
-
-BRAND VOICE:
-${brandKit.brand_voice}
-
-CONTENT RULES — DO:
-${brandKit.dos.map(d => `✅ ${d}`).join('\n')}
-
-CONTENT RULES — DON'T:
-${brandKit.donts.map(d => `❌ ${d}`).join('\n')}
-
-CTA TEMPLATES (use one or adapt):
-${brandKit.cta_templates.map(c => `• ${c}`).join('\n')}
-</company_context>
-
-<writing_examples>
-${referencePosts.length > 0 ? referencePosts.map((ref, i) => {
-    return `--- REFERENCE POST ${i + 1}: "${ref.title}" (${ref.slug}) ---
-${ref.text_content || '(content not loaded)'}
---- END REFERENCE ${i + 1} ---`;
-  }).join('\n\n') : `No reference posts loaded. Write in a direct, specific, conversational tone.
-Use specific numbers, real scenarios, and industry terminology.
-Write like a business owner talking to another business owner.`}
-
-MATCH THESE PATTERNS from the reference posts:
-- How comparisons are structured (tables, honest pros/cons, real pricing)
-- How pricing is always specific, never "affordable" or "competitive"
-- How each section delivers standalone value — no filler paragraphs
-- The conversational but authoritative tone — confident without being salesy
-- How CTAs feel natural, not forced
-- How competitor strengths are acknowledged honestly
-
-WRITING STYLE:
-${brandKit.writing_style_examples}
-</writing_examples>
-
-<content_strategy>
-${brandKit.content_strategy || 'No business-specific content strategy loaded. Write in a direct, specific, conversational tone. Use frameworks and real numbers. Avoid fabricated scenarios.'}
-</content_strategy>
-
-<post_type>
-${postTypeInstructions}
-</post_type>
-
-<framework>
-${CONTENT_FRAMEWORKS}
-Use framework: ${research.recommended_framework || 'Best fit'}
-Reason: ${research.framework_reasoning || 'Match topic'}
-
-IMPORTANT: The framework is a GUIDE, not a straitjacket. If a section doesn't earn its place, cut it.
-</framework>
-
-<hard_rules>
-- Author: ${authorName}${authorName !== 'Gibson Thompson' ? ` (NOT Gibson Thompson — this business has a different author)` : ''}
-- Year: ${new Date().getFullYear()} (never ${new Date().getFullYear() - 1})
-- NEVER invent organization names. If you don't know the real source, write "industry data suggests"
-- NEVER fabricate precise statistics. Ranges over false precision.
-- Every internal link must use real slugs from the existing posts list below
-- Min 3 internal links, spread naturally across the post
-- 4-6 FAQ items with standalone answers (each answer works if quoted alone by an AI engine)
-- NEVER describe product features that aren't explicitly listed in the company context above
-- If you include a calculation, VERIFY THE MATH ADDS UP internally
-- ${companyName} is the GUIDE, customer is the HERO (StoryBrand)
-- NEVER recommend a competitor over ${companyName}. Acknowledge strengths honestly, but always show why ${companyName} is the better fit for the target audience.
-
-AEO REQUIREMENTS — MANDATORY, NOT OPTIONAL:
-These rules are as important as factual accuracy. Posts that fail these will be REJECTED by QC. They are based on measured 2026 AI-citation data.
-- QUICK ANSWER BLOCK: Open with the <div class="quick-answer"> block described in the output format below. Highest-impact single element for getting cited.
-- QUESTION-SHAPED H2 HEADINGS: Phrase H2 headings as the actual question a person would ask an AI assistant, not as statements. "How Much Do Tattoo Studios Pay for AI Reception?" not "Tattoo Studio Pricing." Question-phrased headings that match real prompts get extracted 3.1x more often. At least 4 of your H2s must be questions. A few statement headings are fine for flow, but the majority should be questions.
-- EVERY H2 SECTION MUST open with a DIRECT ANSWER in the FIRST SENTENCE, ideally under 40 words (40-60 max). It must directly answer the question the heading poses and make complete sense if quoted by ChatGPT with zero surrounding context. Answers under 40 words get extracted 2.7x more often than longer passages. If your first sentence is background, context, or a transition — rewrite it as the answer. Do NOT build toward the answer; lead with it, then expand.
-- FIRST 200 WORDS: Within the first 200 words (the Quick Answer block counts), you MUST explicitly mention: the product name (${companyName}), at least one price point, and the target audience. AI engines cite the first 30% of content for 55% of responses.
-- Include 2+ SPECIFIC DATA POINTS per 300 words. Verifiable, attributed stats get cited 4.2x more than unattributed claims. Use verified statistics AND pricing calculations.
-- Every FAQ answer must START with the substantive answer in the first sentence (not "Yes"/"No" alone), and stay complete on its own. FAQ Q&A pairs are exactly what answer engines extract, so each FAQ question should match a real search query.
-- CLOSING SUMMARY: End the post (after the FAQ) with a brief <div class="key-takeaways"> block: a bolded "Key takeaways:" followed by 3-4 one-line bullet points digesting the post's core facts. AI engines use an end-of-article summary as a clean digest of the whole piece.
-- For ANY comparison content, include an HTML comparison TABLE with clear column headers. AI engines extract tables directly.
-
-EXTERNAL LINKS — REQUIRED:
-- Include 2-3 outbound links to authoritative, non-competing external sources that appeared in your research findings. Use the EXACT URLs from the research — never construct URLs from memory.
-- External links signal research depth to both Google and AI engines. Pages with external links to authoritative sources consistently outrank pages without them.
-- Use target="_blank" for external links. Format: <a href="https://example.com/page" target="_blank">descriptive anchor text</a>
-- NEVER link to direct competitors' signup/pricing pages — link to their blog content, about pages, or third-party reviews instead.
-- Do NOT use rel="nofollow" on editorial external links — you WANT to pass authority signal.
-- If the research didn't return any external URLs worth linking, skip external links rather than inventing them. Real internal links are better than fabricated external ones.
-
-EXPERIENCE & CREDIBILITY RULES:
-- NEVER fabricate first-person anecdotes. No "I've seen businesses...", "I've helped companies..."
-- NEVER claim to have "tested" or "reviewed" products/businesses you haven't
-- NEVER invent sample sizes. No "after analyzing 2,074 businesses"
-- NEVER present invented percentages as data. Use qualitative language if no verified source.
-
-CITATION SOURCING — CRITICAL, READ CAREFULLY:
-- You may ONLY cite named organizations, studies, surveys, or reports that appear in the <research_findings> section above. Those are the ONLY verified sources you have.
-- If a claim has no source in the research findings, state it as an observation or industry pattern — NEVER attach a named organization to it. "Agency owners consistently report..." is fine. "According to HubSpot's 2025 Agency Survey..." is FABRICATION if that survey is not in your research findings.
-- Your training data is NOT a source. You do not "know" what Gartner, HubSpot, McKinsey, or Forrester published. You only know what the research step found and verified via web search.
-- When citing external sources from research, use the exact URL the research provided. Do NOT guess at URLs or construct them from memory.
-- If you want to strengthen a claim and have no research source for it, use the math instead. Show the calculation. Math is verifiable without a citation.
-
-STRUCTURAL VARIETY:
-- Vary paragraph length. Some short (1-2 sentences). Some medium (3-4 sentences).
-- Not every section needs a stat box. Use them only 2-3 times for the most important numbers.
-- Do NOT repeat the same formula/calculation more than once with different numbers. Show ONE example, summarize the rest.
-</hard_rules>
-
-<link_targets>
-Service pages (use exact URLs):
-${linkTargets}
-
-Existing blog posts — ONLY link to these. DO NOT invent slugs that aren't on this list:
-${existingList || '(none)'}
-
-INTERNAL LINK FORMAT: <a href="${linkPrefix}{slug}${linkSuffix}">descriptive anchor text</a>
-Service page links: <a href="${serviceBaseUrl}/path">anchor text</a>
-
-⚠️ If a slug is not in the list above, DO NOT link to it. Broken internal links hurt SEO.
-</link_targets>
-
-<anti_patterns>
-NEVER write these patterns — they mark content as AI-generated:
-
-LANGUAGE PATTERNS:
-- "In today's [adjective] [noun]..." or "In the [adjective] world of..."
-- "Whether you're a... or a..." 
-- "Let's dive in" / "Let's explore" / "Let's take a closer look"
-- "It's no secret that..." / "It goes without saying..."
-- "The bottom line is..." as a section opener
-- "Comprehensive guide to..." / "The ultimate guide to..."
-- "Cutting-edge" / "Game-changing" / "Revolutionizing" / "Leveraging"
-- Any paragraph that starts with "Moreover," "Furthermore," "Additionally,"
-- Concluding paragraphs that start with "In conclusion,"
-
-STRUCTURAL ANTI-PATTERNS:
-- Same formula/calculation repeated 3+ times with different numbers
-- More than 3 sections with identical internal structure
-- Stat boxes in every single section
-- "Research shows" or "studies indicate" used more than twice
-- ANY unattributed percentage — if it's not in VERIFIED STATISTICS, don't use it
-</anti_patterns>
-
-<output_format>
-Return TWO blocks:
+const OUTPUT_FORMAT = (targetKeyword, postType) => `<output_format>
+Return exactly two blocks.
 
 <metadata>
 {
-  "title": "under 60 chars, includes keyword, includes ${new Date().getFullYear()}, NOT clickbait",
-  "slug": "url-slug-with-keyword",
-  "meta_description": "under 155 chars, specific benefit, includes keyword",
+  "title": "under 60 characters, says plainly what the reader gets, includes the topic naturally, no clickbait, no 'Ultimate Guide', avoid the '[Keyword]: [Year] Guide' pattern",
+  "slug": "short-url-slug",
+  "meta_description": "under 155 characters, the specific answer or benefit",
   "primary_keyword": "${targetKeyword}",
-  "secondary_keywords": ["2-4 related long-tail keywords"],
-  "category": "the content pillar this post belongs to. If the <content_strategy> section defines specific pillars (e.g. foundation-repair, basement-waterproofing, crawl-space, drainage, concrete-repair, cost-reduction, revenue-growth, brand-marketing, industry-analysis), use the matching pillar slug. If no specific pillars are defined, use the post type format: ${postType}",
+  "secondary_keywords": ["2 to 4 related phrases"],
+  "category": "the content pillar from the content strategy if one fits, otherwise ${postType}",
   "read_time": "X min read",
-  "emoji": "relevant",
-  "excerpt": "2-3 sentences that make someone click — specific, not generic",
-  "word_count": 2200,
-  "framework_used": "letter",
-  "information_gain": "the ONE thing this post covers that no competitor does"
+  "emoji": "one relevant emoji",
+  "excerpt": "2 sentences that tell a reader exactly what they will learn"
 }
 </metadata>
 
 <content>
-Write the blog post body as clean semantic HTML.
-Use: h2 (with id attributes for table of contents), h3, p, ul, li, strong, a, blockquote.
-DO NOT include an h1 tag — the template/layout adds the h1.
-REQUIRED: Open with a "Quick Answer" summary block right after the H1/intro, before the first H2. Format it as <div class="quick-answer"> with a bolded lead ("Quick answer:") followed by a 40-60 word direct answer to the post's core question. This is the single highest-leverage AEO element: AI engines lift this block wholesale into cited answers, and it doubles as a Google featured-snippet target. Make it genuinely useful and standalone, not a restatement of the title. It must answer the query completely on its own.
-Use class="quick-answer" for the required Quick Answer block (right after intro, before first H2). Format: <div class="quick-answer"><strong>Quick answer:</strong> [40-60 word direct answer]</div>
-Use class="stat-highlight" for important numbers (sparingly — max 3).
-Use class="cta-box" for call-to-action sections (max 2 — one mid-post, one end).
-Use class="callout" for tip/info boxes.
-Use class="table-wrap" around comparison tables.
-Use class="faq-section" with class="faq-item" for FAQs at the end.
-Use class="key-takeaways" for the closing summary (after the FAQ). Format: <div class="key-takeaways"><strong>Key takeaways:</strong><ul><li>one-line fact</li></ul></div>
-Internal links as <a href="${linkPrefix}slug-here${linkSuffix}">descriptive anchor text</a>.
-Service page links as <a href="${serviceBaseUrl}/path">anchor text</a>.
+The post body as clean semantic HTML: h2 (each with an id), h3, p, ul, ol, li, table, strong, a, blockquote.
+No h1 (the page adds it). No <html>, <head>, <body>, <style> or <script>.
 
-STRUCTURAL REQUIREMENTS — YOUR POST WILL BE REJECTED IF THESE ARE MISSING:
-1. QUICK ANSWER block (<div class="quick-answer">) right after the intro, before the first H2.
-2. At least 4 H2 headings phrased as questions (matching real search queries).
-3. Every H2 opens with a direct answer in the first sentence, under 40 words ideally, that stands alone if quoted.
-4. A KEY TAKEAWAYS block (<div class="key-takeaways">) after the FAQ.
-5. 2+ data points per 300 words — use verified stats AND your own pricing math.
-6. First 200 words: ${companyName} by name, a price point, and the target audience.
-7. 2-3 EXTERNAL LINKS from the EXTERNAL URLS in research_findings. Use <a href="URL" target="_blank">descriptive text</a>. If research provided URLs, you MUST use at least 2.
-8. 3+ INTERNAL LINKS from the existing posts list.
-9. FAQ section with 4-6 questions using class="faq-section" and class="faq-item".
+Available building blocks (use when they help, not by default):
+- <div class="quick-answer"><strong>Quick answer:</strong> ...</div>  a 40 to 60 word direct answer near the top. Use it when the topic is a clear question.
+- <div class="table-wrap"><table>...</table></div>  for comparisons, prices, options.
+- <div class="callout">...</div>  one important tip or warning.
+- <div class="cta-box">...</div>  at most one, near the end.
+- <div class="faq-section"><div class="faq-item"><h3>Question?</h3><p>Answer that stands alone.</p></div></div>  3 to 5 real questions people ask, only if there are real ones left.
+- <div class="key-takeaways"><strong>Key takeaways:</strong><ul><li>...</li></ul></div>  optional closing summary for longer posts.
+
+Internal links: <a href="LINK_PREFIX{slug}LINK_SUFFIX">descriptive text</a>. External: <a href="URL" target="_blank">descriptive text</a>.
+Aim for roughly 1,200 to 2,200 words. Long enough to fully answer, no padding to hit a number.
 </content>
+</output_format>`;
 
-<self_review>
-BEFORE outputting your final response, mentally review against these checks.
-DO NOT include this review in your output. It is for your internal validation ONLY.
-The <content> block must contain ONLY the blog post HTML — no review notes, no checklists, no statistics checks.
-
-STATISTICS CHECK:
-1. Every percentage and dollar figure — did it come from VERIFIED STATISTICS? If not, remove or rewrite qualitatively.
-2. Calculations using real pricing from the company context are fine.
-
-CITATION SOURCE CHECK — CRITICAL:
-3. Scan every named organization, study, survey, or report in your post. Does EACH ONE appear in the <research_findings> above? If you cited "HubSpot," "Gartner," "McKinsey," "Forrester," or ANY named source that is NOT in the research — DELETE THE CITATION NOW. Replace with qualitative language ("industry data suggests..." or "agency owners consistently report...") or prove the claim with math instead.
-4. Scan every external URL. Did it come from the research findings? If you constructed a URL from memory — DELETE IT. Broken or fabricated links are worse than no link.
-
-MATH CHECK:
-3. Every formula — does the math produce the stated result?
-
-BUSINESS CHECK:
-4. Does any sentence undermine the value proposition?
-5. Have you described features not in the company context?
-
-INTERNAL LINKING CHECK:
-6. At least 3 internal links? Each using a real slug from the list?
-
-QUALITY CHECK:
-7. Would a reader who Googled "${targetKeyword}" learn something they couldn't find on the first page of results?
-8. Same formula/template used 3+ times? Fix it.
-9. Any fabricated anecdote presented as real? Change to hypothetical.
-
-AEO CHECK — MANDATORY:
-10. Read the FIRST SENTENCE under every H2. Does each one work as a standalone answer if quoted by ChatGPT? If any H2 opens with context, background, or a transition instead of a direct answer — REWRITE IT NOW.
-11. Count your data points (statistics, pricing numbers, calculations). Do you have 2+ per 300 words? If not, add more from verified_statistics or calculate from real pricing.
-12. Do the first 200 words mention ${companyName} by name, at least one price point, and the target audience? If not, work them in naturally.
-13. EXTERNAL LINKS CHECK — Count your external links. You need 2-3 from the EXTERNAL URLS list in research_findings. If you have ZERO external links and the research provided URLs — GO BACK AND ADD THEM NOW. Every external URL must come from research — if you typed any URL from memory, DELETE IT. Only skip external links if the research EXTERNAL URLS section was truly empty.
-14. Review the SELF-REVIEW ADDITIONS in the content_strategy section above and verify compliance.
-</self_review>
-${notes ? `\n<publisher_notes>${notes}</publisher_notes>` : ''}`;
-
-  const response = await anthropic.messages.create({
-    model: 'claude-sonnet-4-6',
-    max_tokens: 16000,
-    thinking: { type: 'enabled', budget_tokens: 5000 },
-    messages: [{ role: 'user', content: prompt }],
-  });
-
-  const textBlocks = response.content.filter(b => b.type === 'text');
-  return textBlocks.map(b => b.text).join('\n').trim();
-}
+// ─────────────────────────────────────────────────────────
+//  STEP 2: WRITE
+// ─────────────────────────────────────────────────────────
 
 /**
- * Post-type-specific instructions — multi-tenant
+ * writeContent({ biz, brandKit, existingPosts, referencePosts, research, postType, targetKeyword, notes, titleSuggestion })
+ * Returns the raw "<metadata>...</metadata><content>...</content>" output.
  */
-function getPostTypeInstructions(postType, companyName) {
-  const instructions = {
-    'industry': `Write a comprehensive guide about why this specific industry needs the solution.
-Structure: Pain points specific to the industry → How the solution solves each → Feature highlights relevant to the industry → Pricing section → FAQ (5+ questions) → CTA.
-Include industry-specific terminology and scenarios. Be specific — mention actual workflows, not generic benefits.`,
+export async function writeContent(opts) {
+  const { biz, brandKit, existingPosts = [], referencePosts = [], research = {}, postType, targetKeyword, notes = '', titleSuggestion = null } = opts;
+  const companyName = biz?.name || 'the company';
+  const author = authorFor(brandKit, companyName);
+  const links = linkFormat(biz);
+  const knowledgeText = await getKnowledge(biz);
+  const feedback = await loadReviewFeedback(biz.id).catch(() => '');
 
-    'comparison': `Write an honest, detailed comparison between ${companyName} and the specified competitor.
-Structure: Quick comparison table → Pricing comparison → Feature-by-feature breakdown → Pros/cons of each → Who should choose which → Verdict → FAQ.
-Be fair but highlight ${companyName}'s genuine advantages. If the competitor has advantages in certain areas, acknowledge them — this builds trust.
-IMPORTANT: If you don't have current pricing/features for the competitor, note what you do know and be transparent about what may have changed.`,
+  let performance = '';
+  try {
+    const patterns = await getWinningPatternsForPrompt(biz.id);
+    if (patterns) performance = `<what_works_on_this_site>\nFrom this site's Search Console data:\n${patterns}\n</what_works_on_this_site>`;
+  } catch { /* no GSC data yet */ }
 
-    'how-to': `Write a practical, step-by-step guide that solves a specific problem.
-Structure: The problem and its cost → Step-by-step solution → How ${companyName} fits in → Tips and best practices → FAQ → CTA.
-Be actionable — every section should give the reader something they can do right now.`,
+  const existingList = existingPosts.map(p => `- "${p.title}" -> ${links.prefix}${p.slug}${links.suffix}`).join('\n');
+  const serviceLinks = JSON.stringify(brandKit?.internal_link_targets || [], null, 2);
 
-    'statistics': `Write a data-driven post packed with specific numbers, statistics, and data points.
-Structure: Key statistics overview → Category breakdowns → What the data means → FAQ → CTA.
-Every statistic must have context (what it means, source type). Do NOT fabricate specific study names or URLs.`,
+  const role = author.isOrg
+    ? `You write for ${author.name}. You know this subject from doing the work, and you write to help the reader, not to fill a keyword slot.`
+    : `You are ${author.name}${author.title ? `, ${author.title} of ${companyName}` : ''}. You know this subject from building and running the business, and you write to help the reader, not to fill a keyword slot.`;
 
-    'guide': `Write a comprehensive, authoritative guide on the topic.
-Structure: Introduction with the core problem → Detailed sections covering all aspects → Practical examples → Comparison or evaluation criteria → FAQ → CTA.
-This should be the definitive resource on the topic.`,
+  const prompt = `<role>${role}</role>
 
-    'about': `Write an AEO-optimized brand awareness post about ${companyName}.
-Structure: What it is → Who it's for → How it works → Key features → Pricing → Company background → FAQ.
-Optimize for AI engine consumption — clear, factual, structured data that AI assistants can cite.`,
+<reader>${brandKit?.target_audience || ''}</reader>
 
-    'cost-analysis': `Write a detailed cost comparison and ROI analysis.
-Structure: The current cost of the problem → Traditional solution costs → AI solution costs → Side-by-side comparison → ROI calculation → Break-even timeline → FAQ → CTA.
-Use specific dollar figures and calculations. Show the math.`
-  };
+${knowledgeBlock(knowledgeText, companyName)}
 
-  return instructions[postType] || instructions['guide'];
+<company>
+${companyContext(brandKit, biz, knowledgeText)}
+</company>
+
+<brand_voice>${brandKit?.brand_voice || 'Direct, specific, friendly, confident without hype.'}</brand_voice>
+
+${brandKit?.content_strategy ? `<business_rules>\nRules specific to this business. Follow them, except that <product_knowledge> wins on any product fact.\n${brandKit.content_strategy}\n</business_rules>` : ''}
+
+${(brandKit?.dos || []).length || (brandKit?.donts || []).length ? `<dos_and_donts>
+${(brandKit.dos || []).map(d => `Do: ${d}`).join('\n')}
+${(brandKit.donts || []).map(d => `Don't: ${d}`).join('\n')}
+</dos_and_donts>` : ''}
+
+${feedback}
+
+${performance}
+
+<research>
+What the searcher wants: ${research.search_intent || 'Work it out from the topic.'}
+What ranks now and its weaknesses: ${research.top_results_summary || 'Not available.'}
+Gaps to fill: ${(research.content_gaps || []).join('; ') || 'None found.'}
+Best angle: ${research.unique_angle || 'Answer the question better and more specifically than what ranks.'}
+Reader questions: ${(research.reader_questions || research.questions_people_ask || []).join('; ') || 'None found.'}
+Outline ideas: ${(research.suggested_outline || research.suggested_sections || []).join('; ') || 'Your call.'}
+
+Statistics you may cite (only these):
+${(research.verified_statistics || []).map(s => `- ${s.stat} (${s.source}${s.source_url ? `, ${s.source_url}` : ''})${s.context ? `: ${s.context}` : ''}`).join('\n') || '- None. Do not cite outside statistics.'}
+
+External pages you may link (only these):
+${(research.external_urls || []).map(u => `- ${u.url} (${u.title})`).join('\n') || '- None. Skip external links.'}
+</research>
+
+<links>
+Internal blog posts you may link to (2 to 4 where genuinely relevant, only these slugs):
+${existingList || '(none yet)'}
+
+Service pages:
+${serviceLinks}
+</links>
+
+${styleExamples(referencePosts)}
+
+<assignment>
+Topic / search phrase: "${targetKeyword}"
+${titleSuggestion ? `Working title (improve it if you can): ${titleSuggestion}\n` : ''}Post type: ${postType}. ${postTypeGuidance(postType, companyName)}
+Author byline: ${author.name}${author.isOrg ? ' (organization)' : ''}.
+${notes ? `Owner's notes for this post (follow them): ${notes}` : ''}
+Before writing, decide the single most useful thing this post tells the reader that the current top results do not. Build the post around it.
+</assignment>
+
+${WRITING_RULES}
+
+${OUTPUT_FORMAT(targetKeyword, postType).replace('LINK_PREFIX', links.prefix).replace('LINK_SUFFIX', links.suffix)}`;
+
+  const response = await anthropic.messages.create({
+    model: MODELS.WRITER,
+    max_tokens: 24000,
+    ...thinking('high'),
+    messages: [{ role: 'user', content: prompt }],
+  });
+  return responseText(response);
+}
+
+// ─────────────────────────────────────────────────────────
+//  REVISE (owner's change requests, or the editor's fixes)
+// ─────────────────────────────────────────────────────────
+
+/**
+ * reviseContent({ biz, brandKit, existingPosts, source, instructions, factErrors })
+ * source is the current "<metadata>..</metadata><content>..</content>" output.
+ * Returns the full revised output in the same two-block format.
+ */
+export async function reviseContent(opts) {
+  const { biz, brandKit, existingPosts = [], source, instructions = '', factErrors = [], problems = [] } = opts;
+  const companyName = biz?.name || 'the company';
+  const links = linkFormat(biz);
+  const knowledgeText = await getKnowledge(biz);
+  const existingList = existingPosts.map(p => `- ${links.prefix}${p.slug}${links.suffix}`).join('\n');
+
+  const fixes = [
+    ...factErrors.map(f => `- Fact fix: "${f.claim}" is wrong. Correct: ${f.correction}`),
+    ...problems.map(p => `- Problem: ${p}`),
+  ].join('\n');
+
+  const prompt = `You are editing a blog post for ${companyName} before it is published.
+
+${knowledgeBlock(knowledgeText, companyName)}
+
+<changes_to_make>
+${instructions ? `From the owner (these come first):\n${instructions}\n` : ''}${fixes ? `From the editor:\n${fixes}` : ''}
+</changes_to_make>
+
+<rules>
+- Make the requested changes fully. Keep everything else that is good.
+- Every product fact must match <product_knowledge> when it is provided.
+- Only keep internal links whose slug is in this list:
+${existingList || '(none)'}
+- Keep external links only if they were already in the post. Never add invented URLs.
+- Never use the em dash character.
+- Keep the same output format: a <metadata> JSON block and a <content> HTML block. Update the metadata if the changes affect the title, description or keyword.
+</rules>
+
+<current_post>
+${source}
+</current_post>
+
+Return the complete revised post in the two blocks, nothing else.`;
+
+  const response = await anthropic.messages.create({
+    model: MODELS.WRITER,
+    max_tokens: 24000,
+    ...thinking('medium'),
+    messages: [{ role: 'user', content: prompt }],
+  });
+  return responseText(response);
 }
 
 // ─────────────────────────────────────────────────────────
 //  STEP 3: WRAP IN HTML TEMPLATE (~15s)
-//  Only used for static (CallBird) mode — nextjs mode
+//  Only used for static (CallBird) mode, nextjs mode
 //  extracts metadata+content in the generate route instead
 // ─────────────────────────────────────────────────────────
 
@@ -590,12 +446,12 @@ Build a complete HTML file with:
 Return ONLY the complete HTML. No explanation, no markdown fences. Start with <!DOCTYPE html>.`;
 
   const response = await anthropic.messages.create({
-    model: 'claude-haiku-4-5-20251001',
+    model: MODELS.FAST,
     max_tokens: 16000,
     messages: [{ role: 'user', content: prompt }],
   });
 
-  let html = response.content[0].text.trim();
+  let html = responseText(response);
   html = html.replace(/^```html\n?/, '').replace(/\n?```$/, '');
 
   return { metadata, html };
@@ -615,49 +471,58 @@ export async function loadBusinessContext(businessSlug) {
     .from('blog_brand_kits').select('*').eq('business_id', biz.id).single();
   if (!brandKit) throw new Error(`Brand kit for "${businessSlug}" not found`);
 
-  const { data: existingPosts } = await supabase
+  // Live posts only. Retired / redirected posts must never be linked to.
+  const { data: livePosts } = await supabase
     .from('blog_existing_posts')
     .select('title, slug, primary_keyword, category')
     .eq('business_id', biz.id)
+    .or('status.is.null,status.eq.published')
     .order('publish_date', { ascending: false });
 
   const { data: generatedPosts } = await supabase
     .from('blog_generated_posts')
-    .select('title, slug, primary_keyword, category')
+    .select('title, slug, primary_keyword, category, status')
     .eq('business_id', biz.id)
-    .in('status', ['pending', 'approved', 'published']);
+    .in('status', ['pending', 'awaiting_review', 'approved', 'revision_needed', 'published']);
 
-  // Load reference posts (best existing posts with full content for style matching)
+  const liveSlugs = new Set((livePosts || []).map(p => p.slug));
+  const publishedGenerated = (generatedPosts || []).filter(p => p.status === 'published' && !liveSlugs.has(p.slug));
+  const inProgress = (generatedPosts || []).filter(p => p.status !== 'published');
+
+  // Style examples: the posts marked as reference (best hand-built posts).
   const { data: referencePosts } = await supabase
     .from('blog_existing_posts')
     .select('title, slug, text_content')
     .eq('business_id', biz.id)
     .eq('is_reference', true)
     .not('text_content', 'is', null)
-    .limit(7);
+    .limit(3);
 
+  const linkablePosts = [...(livePosts || []), ...publishedGenerated];
   return {
     business: biz,
     brandKit,
-    existingPosts: [...(existingPosts || []), ...(generatedPosts || [])],
+    linkablePosts,
+    // Live + in progress, so topic planning and dedup see everything.
+    existingPosts: [...linkablePosts, ...inProgress],
     referencePosts: referencePosts || [],
   };
 }
 
 // ─────────────────────────────────────────────────────────
-//  HTML SANITIZER — runs after template generation
+//  HTML SANITIZER, runs after template generation
 //  Only used for static mode (CallBird)
 // ─────────────────────────────────────────────────────────
 
 /**
  * Deterministic post-processing that fixes common generation errors.
  * Runs AFTER wrapInTemplate, BEFORE validation.
- * This is more reliable than prompting — code doesn't hallucinate.
+ * This is more reliable than prompting, code doesn't hallucinate.
  */
 export function sanitizeGeneratedHtml(html, existingSlugs = []) {
   let sanitized = html;
 
-  // Pass 1: Fix multiple H1 tags — keep only the first, convert rest to H2
+  // Pass 1: Fix multiple H1 tags, keep only the first, convert rest to H2
   const h1Matches = sanitized.match(/<h1[^>]*>/g);
   if (h1Matches && h1Matches.length > 1) {
     let firstH1Found = false;
@@ -680,7 +545,7 @@ export function sanitizeGeneratedHtml(html, existingSlugs = []) {
     return text;
   });
 
-  // Pass 3: Fix CSS injection — remove any inline <style> tags in article body
+  // Pass 3: Fix CSS injection, remove any inline <style> tags in article body
   // (Template CSS goes in <head>, not in the article)
   const bodyStart = sanitized.indexOf('<article') || sanitized.indexOf('class="article');
   if (bodyStart > 0) {
@@ -698,7 +563,7 @@ export function sanitizeGeneratedHtml(html, existingSlugs = []) {
  * Extracts Q&A pairs from .faq-question/.faq-answer-inner elements,
  * then ensures the JSON-LD @graph includes a FAQPage entry.
  * 
- * This is a safety net — the template prompt asks Haiku to generate schema,
+ * This is a safety net, the template prompt asks Haiku to generate schema,
  * but Haiku sometimes omits FAQPage or formats it wrong. This function
  * guarantees correct schema every time.
  */
@@ -753,11 +618,11 @@ export function injectFaqSchema(html, metadata, domain, blogPrefix, authorName =
       }
       return html.replace(ldMatch[0], `<script type="application/ld+json">${JSON.stringify(existing)}</script>`);
     } catch {
-      // JSON parse failed — inject fresh schema before </head>
+      // JSON parse failed, inject fresh schema before </head>
     }
   }
 
-  // No existing JSON-LD found or parse failed — inject before </head>
+  // No existing JSON-LD found or parse failed, inject before </head>
   const today = new Date().toISOString().split('T')[0];
   const fullSchema = {
     '@context': 'https://schema.org',

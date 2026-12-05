@@ -50,7 +50,7 @@ function insertUrlIntoSitemap(sitemapXml, url, date) {
  *   'static'  → commit HTML to GitHub (CallBird)
  *   'nextjs'  → DB update + ISR revalidation (VoiceAI Connect)
  */
-export async function publishPost(postId) {
+export async function publishPost(postId, opts = {}) {
   const startTime = Date.now();
 
   const { data: post, error: postError } = await supabase
@@ -63,10 +63,13 @@ export async function publishPost(postId) {
   const publishMode = biz.publish_mode || 'static';
   const results = { steps: [], errors: [] };
 
-  // Cadence check (shared)
-  const cadence = await checkPublishCadence(biz.id, post.category);
-  if (!cadence.allowed) return { steps: [], errors: [{ step: 'cadence_check', error: cadence.reason }], blocked: true, suggestedDate: cadence.suggestedDate };
-  results.steps.push({ step: 'cadence_check', status: 'passed' });
+  // Cadence check. Skipped when Gibson approves a post himself (his approval is
+  // the gate); still applies to anything that publishes without him.
+  if (!opts.skipCadence) {
+    const cadence = await checkPublishCadence(biz.id, post.category);
+    if (!cadence.allowed) return { steps: [], errors: [{ step: 'cadence_check', error: cadence.reason }], blocked: true, suggestedDate: cadence.suggestedDate };
+    results.steps.push({ step: 'cadence_check', status: 'passed' });
+  }
 
   // ─── STATIC MODE (CallBird) ───────────────────────────────────────────────
   if (publishMode === 'static') {

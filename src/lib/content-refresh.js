@@ -3,6 +3,7 @@ import supabase from './supabase.js';
 import { fetchFileContent, commitMultipleFiles } from './github.js';
 import { submitSitemap } from './google-search-console.js';
 import { submitToIndexNow } from './indexnow.js';
+import { MODELS, responseText } from '@/lib/models.js';
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
@@ -103,7 +104,7 @@ export async function analyzePostForRefresh(businessId, slug, owner, repo, branc
   if (!file) throw new Error(`File not found: ${filePath}`);
 
   const response = await anthropic.messages.create({
-    model: 'claude-sonnet-4-20250514',
+    model: MODELS.WRITER,
     max_tokens: 2000,
     tools: [{ type: 'web_search_20250305', name: 'web_search', max_uses: 3 }],
     messages: [{
@@ -215,7 +216,7 @@ export async function applyFullRefresh(owner, repo, branch, blogPrefix, slug, si
   }
 
   const response = await anthropic.messages.create({
-    model: 'claude-sonnet-4-20250514',
+    model: MODELS.WRITER,
     max_tokens: 16000,
     messages: [{
       role: 'user',
@@ -238,7 +239,7 @@ ${file.content}`
     }],
   });
 
-  let updatedHtml = response.content[0].text;
+  let updatedHtml = responseText(response);
 
   // Clean up — Claude sometimes wraps in code fences
   updatedHtml = updatedHtml.replace(/^```html\n?/, '').replace(/\n?```$/, '');

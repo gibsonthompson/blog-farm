@@ -1,0 +1,372 @@
+import supabase from './supabase.js';
+import {
+  runResearch, writeContent, reviseContent, wrapInTemplate,
+  sanitizeGeneratedHtml, injectFaqSchema, loadBusinessContext,
+} from './claude.js';
+import { runQualityControl } from './quality-control.js';
+import { validatePost } from './post-validation.js';
+import { validateNextjsPost } from './post-validation-nextjs.js';
+import { validateKeywordUniqueness, validatePostUniqueness } from './dedup-validator.js';
+import { extractContentAttributes } from './performance.js';
+import { notifyReviewReady } from './notify.js';
+
+/*
+ * ONE PIPELINE FOR EVERY DRAFT (autopilot and the Write A Post button).
+ * Nothing here publishes. Every draft ends in front of Gibson.
+ *
+ *   status 'pending', pipeline_step 1  researched      -> next: write
+ *   status 'pending', pipeline_step 2  written         -> next: check
+ *   status 'pending', pipeline_step 3  fixes queued    -> next: fix, then check again
+ *   status 'awaiting_review'           ready for Gibson (texted)
+ *   status 'revision_needed'           reached Gibson with open problems (texted)
+ *   status 'published' / 'rejected'   Gibson decided
+ *
+ * Each step is one model call and fits inside a single 300s function. The
+ * autopilot and the dashboard both call runNextStep() until the draft lands.
+ */
+
+export const STEP_LABELS = { 1: 'Writing', 2: 'Checking', 3: 'Fixing' };
+// Rough seconds per step, used by the autopilot to decide whether another step
+// fits in the time it has left.
+export const STEP_SECONDS = { research: 120, 1: 210, 2: 170, 3: 210 };
+const MAX_STEP_ATTEMPTS = 3;
+const MAX_AUTO_FIXES = 1;
+
+export function slugify(text) {
+  return String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').substring(0, 80);
+}
+
+function wordCount(html) {
+  return String(html || '').replace(/<[^>]*>/g, ' ').split(/\s+/).filter(Boolean).length;
+}
+
+function parseJson(text, fallback) {
+  try { return JSON.parse(text || ''); } catch { return fallback; }
+}
+
+async function logStep(postId, step, status, details, ms) {
+  try { await supabase.from('blog_generation_logs').insert({ post_id: postId, step, status, details, duration_ms: ms }); } catch { /* ignore */ }
+}
+
+// ─────────────────────────────────────────────────────────
+//  START: topic -> research -> draft row
+// ─────────────────────────────────────────────────────────
+
+/**
+ * startDraft(businessSlug, { keyword, postType, notes, titleSuggestion, queueId, origin, force })
+ * Returns { post } or { blocked: true, reason, conflicts }.
+ */
+export async function startDraft(businessSlug, opts) {
+  const { keyword, postType = 'guide', notes = '', titleSuggestion = null, queueId = null, origin = 'manual', force = false } = opts;
+  if (!keyword || !String(keyword).trim()) throw new Error('A topic is required');
+  const targetKeyword = String(keyword).trim();
+
+  const { data: biz } = await supabase.from('blog_businesses').select('*').eq('slug', businessSlug).single();
+  if (!biz) throw new Error(`Business "${businessSlug}" not found`);
+  const { data: brandKit } = await supabase.from('blog_brand_kits').select('*').eq('business_id', biz.id).maybeSingle();
+
+  const baseSlug = slugify(targetKeyword);
+
+  // A slug already used by a live, retired or in-progress post is never reused.
+  const { data: sameSlug } = await supabase.from('blog_generated_posts')
+    .select('id, title, status').eq('business_id', biz.id).eq('slug', baseSlug);
+  const taken = (sameSlug || []).find(r => !['rejected', 'archived'].includes(r.status));
+  if (taken) return { blocked: true, reason: `That topic already has a post ("${taken.title}", ${taken.status}).`, conflicts: [taken] };
+  const dead = (sameSlug || []).map(r => r.id);
+  if (dead.length) {
+    // Free the slug held by old rejected/archived drafts (their notes stay in the logs).
+    await supabase.from('blog_generated_posts').update({ slug: `${baseSlug}-old-${Date.now().toString(36)}` }).in('id', dead);
+  }
+
+  if (!force) {
+    const dup = await validateKeywordUniqueness(biz.id, targetKeyword, postType, { failClosed: origin === 'autopilot' });
+    if (!dup.safe) return { blocked: true, reason: dup.reason, conflicts: dup.conflicts };
+  }
+
+  const t0 = Date.now();
+  const research = await runResearch(targetKeyword, postType, biz, brandKit, notes);
+  const clusterMatch = (notes || '').match(/Cluster:\s*([^|]+)/i);
+
+  const { data: post, error } = await supabase.from('blog_generated_posts').insert({
+    business_id: biz.id,
+    title: titleSuggestion || targetKeyword,
+    slug: baseSlug,
+    primary_keyword: targetKeyword,
+    category: postType,
+    cluster: clusterMatch ? clusterMatch[1].trim() : null,
+    html_content: '',
+    status: 'pending',
+    pipeline_step: 1,
+    origin,
+    generation_prompt: JSON.stringify({ research, targetKeyword, postType, notes, titleSuggestion, queueId }),
+    word_count: 0,
+  }).select().single();
+  if (error) throw new Error(`Could not save the draft: ${error.message}`);
+
+  if (queueId) await supabase.from('blog_content_queue').update({ status: 'generating', generated_post_id: post.id }).eq('id', queueId);
+  await logStep(post.id, 'research', 'success', {
+    angle: research.unique_angle, stats: (research.verified_statistics || []).length,
+    links: (research.external_urls || []).length,
+  }, Date.now() - t0);
+  return { post };
+}
+
+// ─────────────────────────────────────────────────────────
+//  NEXT STEP
+// ─────────────────────────────────────────────────────────
+
+/**
+ * Runs exactly one step for a draft that is in progress.
+ * Returns the updated post row.
+ */
+export async function runNextStep(postId) {
+  const { data: post } = await supabase.from('blog_generated_posts').select('*').eq('id', postId).single();
+  if (!post) throw new Error('Draft not found');
+  if (post.status !== 'pending' || ![1, 2, 3].includes(post.pipeline_step)) return post;
+
+  const attempts = (post.step_attempts || 0) + 1;
+  if (attempts > MAX_STEP_ATTEMPTS) {
+    await supabase.from('blog_generated_posts').update({
+      status: 'revision_needed', pipeline_step: 4,
+      qc_notes: JSON.stringify({ ...parseJson(post.qc_notes, {}), summary: `The ${STEP_LABELS[post.pipeline_step].toLowerCase()} step failed ${MAX_STEP_ATTEMPTS} times, so this draft stopped. Delete it or request changes to try again.` }),
+    }).eq('id', postId);
+    return (await supabase.from('blog_generated_posts').select('*').eq('id', postId).single()).data;
+  }
+  await supabase.from('blog_generated_posts').update({ step_attempts: attempts }).eq('id', postId);
+
+  const { data: biz } = await supabase.from('blog_businesses').select('*').eq('id', post.business_id).single();
+  try {
+    if (post.pipeline_step === 1) await stepWrite(post, biz);
+    else if (post.pipeline_step === 2) await stepCheck(post, biz);
+    else if (post.pipeline_step === 3) await stepFix(post, biz);
+  } catch (err) {
+    await logStep(postId, `step_${post.pipeline_step}`, 'error', { error: err.message, attempt: attempts }, 0);
+    throw err;
+  }
+  return (await supabase.from('blog_generated_posts').select('*').eq('id', postId).single()).data;
+}
+
+// ── Step 1 -> 2: write ──
+async function stepWrite(post, biz) {
+  const t0 = Date.now();
+  const prompt = parseJson(post.generation_prompt, {});
+  const ctx = await loadBusinessContext(biz.slug);
+  const output = await writeContent({
+    biz: ctx.business, brandKit: ctx.brandKit,
+    existingPosts: ctx.linkablePosts.filter(p => p.slug !== post.slug),
+    referencePosts: ctx.referencePosts,
+    research: prompt.research || {},
+    postType: prompt.postType || post.category,
+    targetKeyword: prompt.targetKeyword || post.primary_keyword,
+    notes: prompt.notes || '',
+    titleSuggestion: prompt.titleSuggestion || null,
+  });
+  if (!output || output.length < 1500 || !/<content>/i.test(output)) throw new Error('The writer returned an incomplete draft');
+
+  const meta = extractMetadata(output, post);
+  await supabase.from('blog_generated_posts').update({
+    source_content: output,
+    title: meta.title || post.title,
+    html_content: extractBody(output),
+    word_count: wordCount(extractBody(output)),
+    pipeline_step: 2, step_attempts: 0,
+    updated_at: new Date().toISOString(),
+  }).eq('id', post.id);
+  await logStep(post.id, 'write', 'success', { chars: output.length }, Date.now() - t0);
+}
+
+// ── Step 2 -> review (or 3): prepare, validate, editor review ──
+async function stepCheck(post, biz) {
+  const t0 = Date.now();
+  const source = post.source_content || post.html_content;
+  const prepared = await prepareForSite(source, post, biz);
+
+  await supabase.from('blog_generated_posts').update({
+    title: prepared.metadata.title || post.title,
+    slug: prepared.slug,
+    meta_description: prepared.metadata.meta_description || null,
+    primary_keyword: prepared.metadata.primary_keyword || post.primary_keyword,
+    secondary_keywords: prepared.metadata.secondary_keywords || [],
+    category: prepared.metadata.category || post.category,
+    read_time: prepared.metadata.read_time || null,
+    emoji: prepared.metadata.emoji || null,
+    excerpt: prepared.metadata.excerpt || null,
+    html_content: prepared.html,
+    word_count: wordCount(prepared.html),
+  }).eq('id', post.id);
+
+  const { data: brandKit } = await supabase.from('blog_brand_kits').select('*').eq('business_id', biz.id).maybeSingle();
+  const qc = await runQualityControl(post.id, biz, brandKit);
+
+  // Save what the site checks found next to the editor's review.
+  const notes = { ...qc, validation: prepared.validation };
+  await supabase.from('blog_generated_posts').update({
+    validation: prepared.validation,
+    qc_notes: JSON.stringify({
+      scores: qc.scores, verdict: qc.verdict, summary: qc.summary || '',
+      fact_errors: qc.fact_errors, issues: qc.issues, suggestions: qc.suggestions,
+      hallucination_flags: qc.hallucination_flags, business_protection_flags: qc.business_protection_flags,
+      validation: prepared.validation,
+    }),
+  }).eq('id', post.id);
+
+  try {
+    const attrs = extractContentAttributes(prepared.html, prepared.metadata, qc);
+    attrs.post_id = post.id;
+    attrs.qc_overall = qc.scores?.overall || null;
+    attrs.qc_info_gain = qc.scores?.originality || null;
+    await supabase.from('blog_post_attributes').upsert(attrs, { onConflict: 'post_id' });
+  } catch { /* attributes are optional */ }
+
+  const blocking = prepared.validation.errors || [];
+  const hasFixes = (qc.fact_errors || []).length > 0 || blocking.length > 0;
+  const autoFixesLeft = (post.auto_fix_count || 0) < MAX_AUTO_FIXES;
+
+  // Wrong facts or broken site checks: fix them once automatically before Gibson
+  // sees the draft. A second failure goes to him flagged, with the reasons.
+  if (hasFixes && autoFixesLeft) {
+    await supabase.from('blog_generated_posts').update({ pipeline_step: 3, step_attempts: 0 }).eq('id', post.id);
+    await logStep(post.id, 'check', 'auto_fix_queued', { fact_errors: qc.fact_errors.length, blocking }, Date.now() - t0);
+    return;
+  }
+
+  const flagged = hasFixes || qc.verdict === 'REJECT';
+  const { data: done } = await supabase.from('blog_generated_posts').update({
+    status: flagged ? 'revision_needed' : 'awaiting_review',
+    pipeline_step: 4, step_attempts: 0,
+    qc_passed: !flagged && qc.verdict === 'PASS',
+    updated_at: new Date().toISOString(),
+  }).eq('id', post.id).select().single();
+
+  const prompt = parseJson(post.generation_prompt, {});
+  if (prompt.queueId) await supabase.from('blog_content_queue').update({ status: 'in_review', generated_post_id: post.id }).eq('id', prompt.queueId);
+
+  await logStep(post.id, 'check', flagged ? 'flagged' : 'ready', { verdict: qc.verdict, overall: qc.scores?.overall, notes }, Date.now() - t0);
+  await notifyReviewReady(done, biz);
+}
+
+// ── Step 3 -> 2: revise with the owner's notes or the editor's fixes ──
+async function stepFix(post, biz) {
+  const t0 = Date.now();
+  const ctx = await loadBusinessContext(biz.slug);
+  const qcNotes = parseJson(post.qc_notes, {});
+  const byOwner = !!(post.pending_instructions || '').trim();
+
+  const revised = await reviseContent({
+    biz: ctx.business, brandKit: ctx.brandKit,
+    existingPosts: ctx.linkablePosts.filter(p => p.slug !== post.slug),
+    source: post.source_content || post.html_content,
+    instructions: post.pending_instructions || '',
+    // Owner revisions also carry the editor's fact fixes, so nothing wrong survives.
+    factErrors: qcNotes.fact_errors || [],
+    problems: (qcNotes.validation?.errors || []),
+  });
+  if (!revised || revised.length < 1500 || !/<content>/i.test(revised)) throw new Error('The revision came back incomplete');
+
+  await supabase.from('blog_generated_posts').update({
+    source_content: revised,
+    html_content: extractBody(revised),
+    word_count: wordCount(extractBody(revised)),
+    pending_instructions: null,
+    revision_count: (post.revision_count || 0) + 1,
+    auto_fix_count: byOwner ? (post.auto_fix_count || 0) : (post.auto_fix_count || 0) + 1,
+    pipeline_step: 2, step_attempts: 0,
+    updated_at: new Date().toISOString(),
+  }).eq('id', post.id);
+  await logStep(post.id, 'fix', 'success', { byOwner, fact_errors: (qcNotes.fact_errors || []).length }, Date.now() - t0);
+}
+
+// ─────────────────────────────────────────────────────────
+//  PREPARE FOR THE SITE
+// ─────────────────────────────────────────────────────────
+
+function extractMetadata(output, post) {
+  const m = String(output || '').match(/<metadata>\s*([\s\S]*?)\s*<\/metadata>/i);
+  if (m) {
+    try { return JSON.parse(m[1].replace(/```json\n?|```/g, '').trim()); } catch { /* fall through */ }
+  }
+  return { title: post.title, slug: post.slug, meta_description: post.meta_description || '', primary_keyword: post.primary_keyword };
+}
+
+function extractBody(output) {
+  const m = String(output || '').match(/<content>\s*([\s\S]*?)\s*<\/content>/i);
+  let html = m ? m[1].trim() : String(output || '').replace(/<metadata>[\s\S]*?<\/metadata>/i, '').trim();
+  html = html.replace(/<!DOCTYPE[^>]*>/gi, '').replace(/<\/?html[^>]*>/gi, '')
+    .replace(/<head>[\s\S]*?<\/head>/gi, '').replace(/<\/?body[^>]*>/gi, '')
+    .replace(/<self_review>[\s\S]*?<\/self_review>/gi, '')
+    .replace(/\s*\u2014\s*/g, ', ')
+    .trim();
+  return html;
+}
+
+async function prepareForSite(source, post, biz) {
+  const metadata = extractMetadata(source, post);
+  // Keep the slug the draft started with unless the writer's slug is clearly better
+  // and free. Changing slugs late breaks queue links, so prefer stability.
+  const slug = post.slug || slugify(metadata.slug || metadata.title);
+  metadata.slug = slug;
+  const errors = [];
+  const warnings = [];
+  let html;
+
+  if ((biz.publish_mode || 'static') === 'nextjs') {
+    html = extractBody(source).replace(/href="blog-([^"]+)\.html"/gi, 'href="/blog/$1"');
+    const check = validateNextjsPost(html, metadata, biz);
+    errors.push(...check.errors);
+    warnings.push(...check.warnings);
+  } else {
+    const wrapped = await wrapInTemplate(source, biz.domain, biz.phone, biz.gtm_id, biz.blog_file_prefix);
+    const { data: allExisting } = await supabase.from('blog_existing_posts').select('slug').eq('business_id', biz.id);
+    const existingSlugs = (allExisting || []).map(p => p.slug);
+    html = sanitizeGeneratedHtml(wrapped.html, existingSlugs);
+    html = injectFaqSchema(html, metadata, biz.domain, biz.blog_file_prefix);
+    const check = validatePost(html, metadata, existingSlugs, biz);
+    errors.push(...(check.errors || []).map(e => e.message || String(e)));
+    warnings.push(...(check.warnings || []).map(w => w.message || String(w)));
+  }
+
+  try {
+    const dup = await validatePostUniqueness(biz.id, metadata.title, metadata.primary_keyword || post.primary_keyword, slug, { excludeId: post.id });
+    if (dup && dup.safe === false) warnings.push(`Possible overlap with an existing post: ${dup.reason}`);
+  } catch { /* dedup is advisory here */ }
+
+  return { metadata, html, slug, validation: { errors, warnings } };
+}
+
+// ─────────────────────────────────────────────────────────
+//  OWNER ACTIONS
+// ─────────────────────────────────────────────────────────
+
+function appendNote(existing, note) {
+  const stamp = new Date().toISOString().split('T')[0];
+  const line = `[${stamp}] ${String(note).trim()}`;
+  return existing ? `${existing}\n${line}` : line;
+}
+
+// Queue a revision with Gibson's notes. The caller then runs runNextStep until
+// the draft is back in review.
+export async function requestChanges(postId, notes) {
+  if (!String(notes || '').trim()) throw new Error('Say what should change');
+  const { data: post } = await supabase.from('blog_generated_posts').select('id, review_notes, status').eq('id', postId).single();
+  if (!post) throw new Error('Draft not found');
+  if (['published', 'retired'].includes(post.status)) throw new Error('This post is already live');
+  await supabase.from('blog_generated_posts').update({
+    status: 'pending', pipeline_step: 3, step_attempts: 0,
+    pending_instructions: String(notes).trim(),
+    review_notes: appendNote(post.review_notes, `Changes: ${notes}`),
+    reviewed_at: new Date().toISOString(),
+  }).eq('id', postId);
+}
+
+export async function rejectDraft(postId, reason) {
+  const { data: post } = await supabase.from('blog_generated_posts').select('id, review_notes, generation_prompt, status').eq('id', postId).single();
+  if (!post) throw new Error('Draft not found');
+  if (['published', 'retired'].includes(post.status)) throw new Error('This post is already live');
+  await supabase.from('blog_generated_posts').update({
+    status: 'rejected', pipeline_step: 4,
+    review_notes: appendNote(post.review_notes, `Rejected: ${reason || 'no reason given'}`),
+    reviewed_at: new Date().toISOString(),
+  }).eq('id', postId);
+  const prompt = parseJson(post.generation_prompt, {});
+  if (prompt.queueId) await supabase.from('blog_content_queue').update({ status: 'rejected' }).eq('id', prompt.queueId);
+}

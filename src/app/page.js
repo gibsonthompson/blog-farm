@@ -1,696 +1,477 @@
 'use client';
-import { useState, useEffect, useCallback } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { api, Select, Seg, useToast, scoreClass, timeAgo, POST_TYPES, STEP_NAMES } from '@/components/ui.js';
+import WritePost from '@/components/WritePost.js';
 
-const BUSINESSES = [
-  { slug: 'callbird', name: 'CallBird AI', color: '#F6B828', bg: '#122092', domain: 'callbirdai.com', linkFormat: 'static' },
-  { slug: 'voiceai-connect', name: 'VoiceAI Connect', color: '#10b981', bg: '#064E3B', domain: 'myvoiceaiconnect.com', linkFormat: 'nextjs' },
-  { slug: 'gtc-group', name: 'The GTC Group', color: '#c9a227', bg: '#0f172a', domain: 'globaltransportconsultinggroup.com', linkFormat: 'nextjs' },
-  { slug: 'rsa', name: 'RSA', color: '#84d2f2', bg: '#273373', domain: 'waterhelpme.com', linkFormat: 'nextjs' },
-  { slug: 'jb-lawn', name: 'JB Lawn Care', color: '#6BBF1A', bg: '#1a3a0a', domain: 'jblawncareandhauling.com', linkFormat: 'nextjs' },
-  { slug: 'greenline', name: 'Green Line Lawn Care', color: '#a6ce2a', bg: '#010101', domain: 'greenlinelawncarellc.com', linkFormat: 'nextjs' },
+const TABS = [
+  { key: 'review', label: 'Review' },
+  { key: 'writing', label: 'Writing' },
+  { key: 'published', label: 'Published' },
+  { key: 'ideas', label: 'Ideas' },
+  { key: 'businesses', label: 'Businesses' },
 ];
-
-const STATUS_COLORS = {
-  pending: { bg: '#FEF3C7', text: '#92400E', label: 'Pending Review' },
-  approved: { bg: '#D1FAE5', text: '#065F46', label: 'Approved' },
-  published: { bg: '#DBEAFE', text: '#1E40AF', label: 'Published' },
-  rejected: { bg: '#FEE2E2', text: '#991B1B', label: 'Rejected' },
-  revision_needed: { bg: '#FDE68A', text: '#78350F', label: 'Needs Revision' },
-  failed: { bg: '#FEE2E2', text: '#991B1B', label: 'Failed' },
-};
-
-const POST_TYPES = [
-  { value: 'industry', label: 'Industry Guide', desc: 'AI Receptionist for [Industry]' },
-  { value: 'comparison', label: 'Competitor Comparison', desc: 'vs [Competitor]' },
-  { value: 'how-to', label: 'How-To Guide', desc: 'How to [Solve Problem]' },
-  { value: 'statistics', label: 'Statistics & Data', desc: 'Data-driven post with numbers' },
-  { value: 'guide', label: 'Comprehensive Guide', desc: 'Definitive resource on a topic' },
-  { value: 'cost-analysis', label: 'Cost Analysis', desc: 'ROI and cost comparison' },
-  { value: 'about', label: 'Brand / AEO', desc: 'AEO-optimized brand awareness' },
-  { value: 'cost-reduction', label: 'Cost Reduction', desc: 'Cost savings analysis' },
-  { value: 'revenue-growth', label: 'Revenue Growth', desc: 'Revenue optimization' },
-  { value: 'brand-marketing', label: 'Brand & Marketing', desc: 'Online presence & branding' },
-  { value: 'industry-analysis', label: 'Industry Analysis', desc: 'Market trends & outlook' },
-];
-
-const STEP_COSTS = {
-  research: { est: 0.05, label: 'Research + Web Search' },
-  write: { est: 0.35, label: 'Write Content + Thinking' },
-  template_static: { est: 0.25, label: 'HTML Template Wrap' },
-  template_nextjs: { est: 0.00, label: 'Metadata Extract (no API)' },
-  qc: { est: 0.15, label: 'Quality Control + Thinking' },
-};
 
 export default function Dashboard() {
-  const [activeBiz, setActiveBiz] = useState(BUSINESSES[0]);
-  const [posts, setPosts] = useState([]);
-  const [loading, setLoading] = useState(true);
-  const [generating, setGenerating] = useState(false);
-  const [publishing, setPublishing] = useState(null);
-  const [previewId, setPreviewId] = useState(null);
-  const [previewHtml, setPreviewHtml] = useState('');
-  const [genResult, setGenResult] = useState(null);
-  const [error, setError] = useState(null);
-  const [recs, setRecs] = useState(null);
-  const [recsLoading, setRecsLoading] = useState(false);
-  const [runCost, setRunCost] = useState(0);
-  const [expandedNotes, setExpandedNotes] = useState(null);
+  const [data, setData] = useState(null);
+  const [error, setError] = useState('');
+  const [tab, setTab] = useState('review');
+  const [biz, setBiz] = useState('all');
+  const [writer, setWriter] = useState(null); // null | { preset }
+  const [toast, setToast] = useToast();
 
-  const [keyword, setKeyword] = useState('');
-  const [postType, setPostType] = useState('guide');
-  const [notes, setNotes] = useState('');
-
-  const fetchPosts = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetch(`/api/posts?business=${activeBiz.slug}`);
-      const data = await res.json();
-      setPosts(data.posts || []);
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setLoading(false);
-    }
-  }, [activeBiz.slug]);
-
+  const load = useCallback(async () => {
+    try { setData(await api('/api/overview')); setError(''); }
+    catch (err) { setError(err.message); }
+  }, []);
+  useEffect(() => { load(); }, [load]);
   useEffect(() => {
-    fetchPosts();
-    setRecs(null);
-    setGenResult(null);
-    setRunCost(0);
-    setExpandedNotes(null);
-  }, [fetchPosts]);
+    const t = new URLSearchParams(window.location.search).get('tab');
+    if (t && TABS.some(x => x.key === t)) setTab(t);
+  }, []);
 
-  function switchBusiness(slug) {
-    const biz = BUSINESSES.find(b => b.slug === slug);
-    if (biz) setActiveBiz(biz);
+  const businesses = data?.businesses || [];
+  const filter = (rows) => biz === 'all' ? rows : rows.filter(r => r.business?.slug === biz);
+  const review = filter(data?.review || []);
+  const writing = filter(data?.inProgress || []);
+  const published = filter(data?.published || []);
+  const clicks = published.reduce((s, p) => s + (p.clicks || 0), 0);
+
+  const bizOptions = [{ value: 'all', label: 'All Businesses' }, ...businesses.map(b => ({ value: b.slug, label: b.name }))];
+
+  async function logout() {
+    await fetch('/api/login', { method: 'DELETE' });
+    window.location.href = '/login';
   }
-
-  async function fetchRecommendations() {
-    setRecsLoading(true);
-    setError(null);
-    try {
-      const res = await fetch(`/api/keywords?recommend=true&count=8&business=${activeBiz.slug}`);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
-      setRecs(data);
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setRecsLoading(false);
-    }
-  }
-
-  function useRecommendation(rec) {
-    setKeyword(rec.target_keyword);
-    setPostType(rec.post_type);
-    setNotes(rec.notes || '');
-    setGenResult(null);
-    setRunCost(0);
-    document.getElementById('generate-section')?.scrollIntoView({ behavior: 'smooth' });
-  }
-
-  const [genStep, setGenStep] = useState('');
-
-  async function callStep(action, body) {
-    const res = await fetch('/api/generate', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action, businessSlug: activeBiz.slug, ...body }),
-    });
-    let data;
-    try {
-      const text = await res.text();
-      data = JSON.parse(text);
-    } catch {
-      throw new Error(`Step "${action}" returned invalid response (HTTP ${res.status})`);
-    }
-    if (!res.ok) throw new Error(data.error || data.reason || `Step "${action}" failed (HTTP ${res.status})`);
-    return data;
-  }
-
-  async function handleGenerate(e) {
-    e.preventDefault();
-    if (!keyword.trim()) return;
-    setGenerating(true);
-    setError(null);
-    setGenResult(null);
-    setGenStep('');
-    setRunCost(0);
-    let totalCost = 0;
-
-    try {
-      setGenStep('🔍 Researching topic & finding real statistics...');
-      const step1 = await callStep('research', {
-        targetKeyword: keyword.trim(), postType, notes: notes.trim(),
-      });
-      totalCost += STEP_COSTS.research.est;
-      setRunCost(totalCost);
-      const postId = step1.postId;
-
-      setGenStep(`✍️ Writing content (${step1.research?.verifiedStats || 0} verified stats, ${step1.research?.gaps || 0} gaps found)...`);
-      await callStep('write', { postId });
-      totalCost += STEP_COSTS.write.est;
-      setRunCost(totalCost);
-
-      const templateKey = activeBiz.linkFormat === 'nextjs' ? 'template_nextjs' : 'template_static';
-      setGenStep(activeBiz.linkFormat === 'nextjs' ? '📦 Extracting metadata...' : '🏗️ Building HTML & running validation...');
-      const step3 = await callStep('template', { postId });
-      totalCost += STEP_COSTS[templateKey].est;
-      setRunCost(totalCost);
-
-      if (step3.validation && !step3.validation.valid) {
-        setGenResult({ ...step3, qc: null, validationFailed: true, cost: totalCost });
-        setKeyword('');
-        setNotes('');
-        fetchPosts();
-        return;
-      }
-
-      if (step3.dedup && !step3.dedup.unique) {
-        setGenResult({ ...step3, qc: null, dedupFailed: true, cost: totalCost });
-        setKeyword('');
-        setNotes('');
-        fetchPosts();
-        return;
-      }
-
-      setGenStep('✅ Running quality control (32 checks)...');
-      const step4 = await callStep('qc', { postId });
-      totalCost += STEP_COSTS.qc.est;
-      setRunCost(totalCost);
-
-      setGenResult({ ...step4, cost: totalCost });
-      setKeyword('');
-      setNotes('');
-      fetchPosts();
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setGenerating(false);
-      setGenStep('');
-    }
-  }
-
-  async function handleApprove(postId) {
-    if (!confirm('Publish this post? This will deploy to the live website.')) return;
-    setPublishing(postId);
-    setError(null);
-    try {
-      const res = await fetch('/api/approve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ postId }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
-      fetchPosts();
-    } catch (e) {
-      setError(e.message);
-    } finally {
-      setPublishing(null);
-    }
-  }
-
-  async function handleReject(postId) {
-    if (!confirm('Reject this post?')) return;
-    try {
-      await fetch('/api/reject', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ postId }),
-      });
-      fetchPosts();
-    } catch (e) {
-      setError(e.message);
-    }
-  }
-
-  async function handlePreview(postId) {
-    try {
-      const res = await fetch(`/api/posts/${postId}`);
-      const data = await res.json();
-      setPreviewHtml(data.html_content);
-      setPreviewId(postId);
-    } catch (e) {
-      setError(e.message);
-    }
-  }
-
-  function getLiveUrl(post) {
-    if (activeBiz.linkFormat === 'nextjs') {
-      return `https://${activeBiz.domain}/blog/${post.slug}`;
-    }
-    return `https://${activeBiz.domain}/blog-${post.slug}.html`;
-  }
-
-  function parseQcNotes(post) {
-    const result = { heldReason: null, hallucinations: [], bizFlags: [], validationErrors: [], scores: null };
-    
-    // From qc_score (set by autopilot)
-    if (post.qc_score) {
-      result.hallucinations = post.qc_score.hallucination_flags || [];
-      result.bizFlags = post.qc_score.business_protection_flags || [];
-      result.scores = post.qc_score.scores || post.qc_score;
-    }
-
-    // From qc_notes (JSON string with held_reason, validation_errors, etc.)
-    if (post.qc_notes) {
-      try {
-        const notes = typeof post.qc_notes === 'string' ? JSON.parse(post.qc_notes) : post.qc_notes;
-        result.heldReason = notes.held_reason || null;
-        result.validationErrors = notes.validation_errors || [];
-        if (notes.scores) result.scores = notes.scores;
-      } catch { /* ignore parse errors */ }
-    }
-
-    return result;
-  }
-
-  const publishedCount = posts.filter(p => p.status === 'published').length;
-  const pendingCount = posts.filter(p => ['pending', 'revision_needed'].includes(p.status)).length;
 
   return (
-    <div style={styles.container}>
-      {/* Header */}
-      <header style={styles.header}>
-        <div style={styles.headerInner}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
-            <h1 style={styles.logo}>Blog Automation</h1>
-            <div style={styles.bizSelector}>
-              {BUSINESSES.map(biz => (
-                <button
-                  key={biz.slug}
-                  onClick={() => switchBusiness(biz.slug)}
-                  style={{
-                    ...styles.bizTab,
-                    background: activeBiz.slug === biz.slug ? biz.bg : 'transparent',
-                    color: activeBiz.slug === biz.slug ? biz.color : '#64748B',
-                    borderColor: activeBiz.slug === biz.slug ? biz.color : '#334155',
-                  }}
-                >
-                  {biz.name}
-                </button>
-              ))}
-            </div>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <div style={{ fontSize: 12, color: '#64748B', textAlign: 'right' }}>
-              <div>{activeBiz.domain}</div>
-              <div>{activeBiz.linkFormat === 'nextjs' ? 'Next.js ISR' : 'Static HTML'}</div>
-            </div>
-            <span style={{ ...styles.badge, background: activeBiz.bg, color: activeBiz.color }}>{activeBiz.name}</span>
+    <div className="shell">
+      <div className="topbar">
+        <div className="brand">
+          <div className="brand-mark">BF</div>
+          <div>
+            <div className="brand-name">Blog Farm</div>
+            <div className="brand-sub">Nothing goes live until you approve it</div>
           </div>
         </div>
-      </header>
+        <Select value={biz} onChange={setBiz} options={bizOptions} ariaLabel="Business" style={{ minWidth: 200 }} />
+        <button className="btn btn-primary" onClick={() => setWriter({ preset: null })} disabled={!businesses.length}>Write A Post</button>
+        <button className="btn btn-ghost btn-sm" onClick={logout}>Log Out</button>
+      </div>
 
-      <main style={styles.main}>
-        {/* Quick Stats */}
-        <div style={{ display: 'flex', gap: 12, marginBottom: 20, flexWrap: 'wrap' }}>
-          <div style={styles.statBox}>
-            <div style={styles.statNum}>{posts.length}</div>
-            <div style={styles.statLabel}>Generated</div>
-          </div>
-          <div style={styles.statBox}>
-            <div style={{ ...styles.statNum, color: '#34D399' }}>{publishedCount}</div>
-            <div style={styles.statLabel}>Published</div>
-          </div>
-          <div style={styles.statBox}>
-            <div style={{ ...styles.statNum, color: '#FBBF24' }}>{pendingCount}</div>
-            <div style={styles.statLabel}>Pending</div>
-          </div>
-          {runCost > 0 && (
-            <div style={styles.statBox}>
-              <div style={{ ...styles.statNum, color: '#F87171' }}>${runCost.toFixed(2)}</div>
-              <div style={styles.statLabel}>Last Run Cost</div>
-            </div>
-          )}
-        </div>
+      {error && <div className="notice notice-red" style={{ marginBottom: 14 }}>{error}</div>}
 
-        {/* AI Strategy Section */}
-        <section style={styles.card}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 16, flexWrap: 'wrap', gap: 8 }}>
-            <h2 style={styles.cardTitle}>Content Strategy — {activeBiz.name}</h2>
-            <button onClick={fetchRecommendations} style={{ ...styles.generateBtn, background: activeBiz.bg }} disabled={recsLoading}>
-              {recsLoading ? '⏳ Analyzing Gaps...' : '🧠 Get AI Recommendations'}
+      <div className="grid grid-4">
+        <Stat label="Waiting For You" value={data ? review.length : '...'} note={review.length ? 'Open one to approve or send back' : 'All caught up'} />
+        <Stat label="Being Written" value={data ? writing.length : '...'} note="Research, writing and checks" />
+        <Stat label="Published, Last 120 Days" value={data ? published.length : '...'} note={`${data ? filter(data.published || []).filter(p => p.publish_date >= new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10)).length : 0} in the last 30 days`} />
+        <Stat label="Clicks, Last 28 Days" value={data ? clicks.toLocaleString() : '...'} note={data?.snapshotDate ? `On those posts, as of ${data.snapshotDate}` : 'No Search Console data yet'} />
+      </div>
+
+      <div className="tabs" role="tablist">
+        {TABS.map(t => {
+          const n = t.key === 'review' ? review.length : t.key === 'writing' ? writing.length : null;
+          return (
+            <button key={t.key} role="tab" aria-selected={tab === t.key} className={`tab ${tab === t.key ? 'active' : ''}`} onClick={() => setTab(t.key)}>
+              {t.label}{n !== null && <span className={`count ${n ? '' : 'zero'}`}>{n}</span>}
             </button>
-          </div>
+          );
+        })}
+      </div>
 
-          {recs && (
-            <>
-              <div style={{ display: 'flex', gap: 12, marginBottom: 16, flexWrap: 'wrap' }}>
-                <div style={styles.statBox}>
-                  <div style={styles.statNum}>{recs.existingCount}</div>
-                  <div style={styles.statLabel}>Total Posts</div>
-                </div>
-                {recs.totalOpportunities !== null && (
-                  <div style={styles.statBox}>
-                    <div style={styles.statNum}>{recs.totalOpportunities}</div>
-                    <div style={styles.statLabel}>Gaps Found</div>
-                  </div>
-                )}
-                {recs.coverage && Object.entries(recs.coverage).map(([cat, data]) => (
-                  <div key={cat} style={styles.statBox}>
-                    <div style={{ ...styles.statNum, fontSize: 18, color: data.coveragePercent > 60 ? '#34D399' : data.coveragePercent > 30 ? '#FBBF24' : '#F87171' }}>
-                      {data.coveragePercent}%
-                    </div>
-                    <div style={styles.statLabel}>{cat.replace(/([A-Z])/g, ' $1').trim()}</div>
-                  </div>
-                ))}
-              </div>
-
-              {recs.recommendations && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  {recs.recommendations.map((rec, i) => (
-                    <div key={i} style={{ ...styles.recRow, borderLeft: `3px solid ${rec.business_impact === 'high' ? '#34D399' : rec.business_impact === 'medium' ? '#FBBF24' : '#64748B'}` }}>
-                      <div style={{ flex: 1 }}>
-                        <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 4, flexWrap: 'wrap' }}>
-                          <span style={styles.rankBadge}>#{rec.rank}</span>
-                          <strong style={{ fontSize: 14, color: '#F8FAFC' }}>{rec.title}</strong>
-                          <span style={{ fontSize: 11, background: '#334155', padding: '2px 6px', borderRadius: 4, color: '#94A3B8' }}>{rec.post_type}</span>
-                          <span style={{ fontSize: 11, background: rec.business_impact === 'high' ? '#064E3B' : '#1E293B', padding: '2px 6px', borderRadius: 4, color: rec.business_impact === 'high' ? '#34D399' : '#94A3B8' }}>{rec.business_impact}</span>
-                        </div>
-                        <div style={{ fontSize: 12, color: '#94A3B8', lineHeight: 1.4 }}>
-                          <span style={{ color: '#CBD5E1' }}>Keyword:</span> {rec.target_keyword} — {rec.reasoning}
-                        </div>
-                      </div>
-                      <button onClick={() => useRecommendation(rec)} style={{ ...styles.useRecBtn, background: activeBiz.bg, color: activeBiz.color }}>
-                        ⚡ Generate
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </>
-          )}
-
-          {!recs && !recsLoading && (
-            <p style={{ color: '#64748B', fontSize: 14, margin: 0 }}>
-              Analyze content gaps and get prioritized topic recommendations for {activeBiz.name}.
-            </p>
-          )}
-        </section>
-
-        {/* Generate Section */}
-        <section id="generate-section" style={styles.card}>
-          <h2 style={styles.cardTitle}>Generate New Post</h2>
-          <form onSubmit={handleGenerate} style={styles.form}>
-            <div style={styles.formRow}>
-              <div style={styles.formGroup}>
-                <label style={styles.label}>Target Keyword</label>
-                <input
-                  style={styles.input}
-                  value={keyword}
-                  onChange={e => setKeyword(e.target.value)}
-                  placeholder="e.g., reduce AI receptionist client churn rate"
-                  disabled={generating}
-                />
-              </div>
-              <div style={styles.formGroup}>
-                <label style={styles.label}>Post Type</label>
-                <select style={styles.select} value={postType} onChange={e => setPostType(e.target.value)} disabled={generating}>
-                  {POST_TYPES.map(t => (
-                    <option key={t.value} value={t.value}>{t.label} — {t.desc}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
-            <div style={styles.formGroup}>
-              <label style={styles.label}>Additional Notes (optional)</label>
-              <textarea
-                style={{ ...styles.input, minHeight: 60, resize: 'vertical' }}
-                value={notes}
-                onChange={e => setNotes(e.target.value)}
-                placeholder="Any specific instructions, angles, or data to include..."
-                disabled={generating}
-              />
-            </div>
-            <div style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
-              <button type="submit" style={{ ...styles.generateBtn, background: activeBiz.bg }} disabled={generating || !keyword.trim()}>
-                {generating ? (genStep || '⏳ Starting...') : `⚡ Generate for ${activeBiz.name}`}
-              </button>
-              {generating && runCost > 0 && (
-                <span style={{ fontSize: 13, color: '#94A3B8' }}>Est. cost so far: ${runCost.toFixed(2)}</span>
-              )}
-            </div>
-          </form>
-
-          {!generating && runCost > 0 && (
-            <div style={{ marginTop: 12, padding: '8px 12px', background: '#0F172A', borderRadius: 6, fontSize: 12, color: '#64748B' }}>
-              💰 Estimated run cost: <strong style={{ color: '#F8FAFC' }}>${runCost.toFixed(2)}</strong>
-              {' '}({Object.entries(STEP_COSTS).filter(([k]) => {
-                if (k === 'template_static') return activeBiz.linkFormat !== 'nextjs';
-                if (k === 'template_nextjs') return activeBiz.linkFormat === 'nextjs';
-                return true;
-              }).map(([, v]) => `${v.label}: $${v.est.toFixed(2)}`).join(' + ')})
-            </div>
-          )}
-
-          {genResult && (
-            <div style={{ ...styles.resultBox, background: genResult.validationFailed || genResult.dedupFailed ? '#7F1D1D' : '#064E3B' }}>
-              {genResult.dedupFailed ? (
-                <>
-                  <strong style={{ color: '#FCA5A5' }}>⚠️ Duplicate Detected:</strong> {genResult.dedup?.recommendation}
-                  <div style={{ marginTop: 4, fontSize: 13, color: '#FECACA' }}>
-                    Slug &quot;{genResult.post?.slug}&quot; already exists. Try a different keyword angle.
-                  </div>
-                </>
-              ) : genResult.validationFailed ? (
-                <>
-                  <strong style={{ color: '#FCA5A5' }}>⛔ Validation Failed:</strong> {genResult.post?.title}
-                  <div style={{ marginTop: 8, fontSize: 13, color: '#FCA5A5' }}>
-                    {genResult.validation?.errors?.join(' | ')}
-                  </div>
-                </>
-              ) : genResult.qc ? (
-                <>
-                  <strong>✅ Generated:</strong> {genResult.post?.title} ({genResult.post?.word_count} words)
-                  <br />
-                  <strong>QC:</strong> {genResult.qc.verdict}
-                  {genResult.qc.scores && (
-                    <span> — SEO: {genResult.qc.scores.seo}/10, AEO: {genResult.qc.scores.aeo_readiness}/10, Info Gain: {genResult.qc.scores.information_gain}/10, Overall: {genResult.qc.scores.overall}/10</span>
-                  )}
-                  {genResult.cost && <span style={{ color: '#94A3B8' }}> — Est. cost: ${genResult.cost.toFixed(2)}</span>}
-                  {genResult.qc.hallucination_flags?.length > 0 && (
-                    <div style={{ marginTop: 8, fontSize: 13, color: '#FCA5A5' }}>
-                      ⚠️ Hallucination flags: {genResult.qc.hallucination_flags.join(' | ')}
-                    </div>
-                  )}
-                  {genResult.qc.business_protection_flags?.length > 0 && (
-                    <div style={{ marginTop: 4, fontSize: 13, color: '#FCA5A5' }}>
-                      🛡️ Business flags: {genResult.qc.business_protection_flags.join(' | ')}
-                    </div>
-                  )}
-                </>
-              ) : (
-                <strong>⏳ Post generated, pending QC</strong>
-              )}
-            </div>
-          )}
-        </section>
-
-        {/* Error */}
-        {error && (
-          <div style={styles.errorBox}>
-            <strong>Error:</strong> {error}
-            <button onClick={() => setError(null)} style={styles.dismissBtn}>✕</button>
-          </div>
-        )}
-
-        {/* Posts List */}
-        <section style={styles.card}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-            <h2 style={styles.cardTitle}>Generated Posts — {activeBiz.name} ({posts.length})</h2>
-            <button onClick={fetchPosts} style={styles.refreshBtn}>↻ Refresh</button>
-          </div>
-
-          {loading ? (
-            <p style={{ color: '#94A3B8', textAlign: 'center', padding: 40 }}>Loading...</p>
-          ) : posts.length === 0 ? (
-            <p style={{ color: '#94A3B8', textAlign: 'center', padding: 40 }}>No generated posts yet for {activeBiz.name}.</p>
-          ) : (
-            <div style={styles.postsList}>
-              {posts.map(post => {
-                const statusInfo = STATUS_COLORS[post.status] || STATUS_COLORS.pending;
-                const qcInfo = parseQcNotes(post);
-                const hasNotes = qcInfo.heldReason || qcInfo.hallucinations.length > 0 || qcInfo.bizFlags.length > 0 || qcInfo.validationErrors.length > 0;
-                const isExpanded = expandedNotes === post.id;
-
-                return (
-                  <div key={post.id} style={styles.postRow}>
-                    <div style={styles.postInfo}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                        <span style={{ fontSize: 20 }}>{post.emoji || '📝'}</span>
-                        <strong style={{ fontSize: 15 }}>{post.title}</strong>
-                      </div>
-                      <div style={styles.postMeta}>
-                        <span style={{ ...styles.statusBadge, backgroundColor: statusInfo.bg, color: statusInfo.text }}>
-                          {statusInfo.label}
-                        </span>
-                        {post.primary_keyword && <span>{post.primary_keyword}</span>}
-                        {post.word_count > 0 && <span>{post.word_count} words</span>}
-                        {post.read_time && <span>{post.read_time}</span>}
-                        {post.qc_score?.overall && <span>QC: {post.qc_score.overall}/10</span>}
-                        <span>{new Date(post.created_at).toLocaleDateString()}</span>
-                      </div>
-
-                      {/* QC Scores row */}
-                      {qcInfo.scores && (
-                        <div style={{ display: 'flex', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
-                          {Object.entries(qcInfo.scores).filter(([k]) => k !== 'overall').map(([key, val]) => (
-                            <span key={key} style={{
-                              fontSize: 11, padding: '2px 6px', borderRadius: 4,
-                              background: val >= 7 ? '#064E3B' : val >= 5 ? '#78350F' : '#7F1D1D',
-                              color: val >= 7 ? '#34D399' : val >= 5 ? '#FBBF24' : '#FCA5A5',
-                            }}>
-                              {key.replace(/_/g, ' ')}: {val}
-                            </span>
-                          ))}
-                        </div>
-                      )}
-
-                      {/* Hold reason badge */}
-                      {qcInfo.heldReason && (
-                        <div style={{ marginTop: 6, fontSize: 12, color: '#FBBF24', display: 'flex', alignItems: 'center', gap: 6 }}>
-                          ⚠️ <span>Held: {qcInfo.heldReason}</span>
-                        </div>
-                      )}
-
-                      {/* Expandable QC details */}
-                      {hasNotes && (
-                        <button
-                          onClick={() => setExpandedNotes(isExpanded ? null : post.id)}
-                          style={{ background: 'none', border: 'none', color: '#64748B', fontSize: 12, cursor: 'pointer', marginTop: 4, padding: 0, textDecoration: 'underline' }}
-                        >
-                          {isExpanded ? '▾ Hide QC details' : '▸ Show QC details'}
-                        </button>
-                      )}
-
-                      {isExpanded && (
-                        <div style={{ marginTop: 8, padding: 12, background: '#0F172A', borderRadius: 6, fontSize: 12, lineHeight: 1.6 }}>
-                          {qcInfo.hallucinations.length > 0 && (
-                            <div style={{ marginBottom: 8 }}>
-                              <strong style={{ color: '#FCA5A5' }}>⚠️ Hallucination Flags:</strong>
-                              {qcInfo.hallucinations.map((h, i) => (
-                                <div key={i} style={{ color: '#FDA4AF', marginTop: 4, paddingLeft: 12, borderLeft: '2px solid #7F1D1D' }}>{h}</div>
-                              ))}
-                            </div>
-                          )}
-                          {qcInfo.bizFlags.length > 0 && (
-                            <div style={{ marginBottom: 8 }}>
-                              <strong style={{ color: '#FBBF24' }}>🛡️ Business Protection Flags:</strong>
-                              {qcInfo.bizFlags.map((f, i) => (
-                                <div key={i} style={{ color: '#FDE68A', marginTop: 4, paddingLeft: 12, borderLeft: '2px solid #78350F' }}>{f}</div>
-                              ))}
-                            </div>
-                          )}
-                          {qcInfo.validationErrors.length > 0 && (
-                            <div>
-                              <strong style={{ color: '#FCA5A5' }}>⛔ Validation Errors:</strong>
-                              {qcInfo.validationErrors.map((e, i) => (
-                                <div key={i} style={{ color: '#FDA4AF', marginTop: 4, paddingLeft: 12, borderLeft: '2px solid #7F1D1D' }}>{typeof e === 'string' ? e : e.message || JSON.stringify(e)}</div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                    <div style={styles.postActions}>
-                      <button onClick={() => handlePreview(post.id)} style={styles.actionBtn}>👁 Preview</button>
-                      {(post.status === 'pending' || post.status === 'revision_needed') && (
-                        <>
-                          <button
-                            onClick={() => handleApprove(post.id)}
-                            style={{ ...styles.approveBtn, background: activeBiz.bg }}
-                            disabled={publishing === post.id}
-                          >
-                            {publishing === post.id ? '⏳...' : '✅ Publish'}
-                          </button>
-                          <button onClick={() => handleReject(post.id)} style={styles.rejectBtn}>❌</button>
-                        </>
-                      )}
-                      {post.status === 'published' && (
-                        <a href={getLiveUrl(post)} target="_blank" rel="noopener" style={styles.liveLink}>
-                          🔗 View Live
-                        </a>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      </main>
-
-      {/* Preview Modal */}
-      {previewId && (
-        <div style={styles.modal} onClick={() => setPreviewId(null)}>
-          <div style={styles.modalContent} onClick={e => e.stopPropagation()}>
-            <div style={styles.modalHeader}>
-              <span style={{ fontWeight: 600 }}>Preview — {activeBiz.name}</span>
-              <button onClick={() => setPreviewId(null)} style={styles.modalClose}>✕</button>
-            </div>
-            {activeBiz.linkFormat === 'nextjs' ? (
-              <div style={{ flex: 1, overflow: 'auto', padding: 24, background: '#050505', color: '#fafaf9' }}
-                dangerouslySetInnerHTML={{ __html: previewHtml }}
-              />
-            ) : (
-              <iframe
-                srcDoc={previewHtml}
-                style={styles.previewFrame}
-                title="Blog Post Preview"
-                sandbox="allow-same-origin"
-              />
-            )}
-          </div>
-        </div>
+      {!data && !error && <div className="card empty"><span className="spin" /></div>}
+      {data && tab === 'review' && <ReviewTab rows={review} />}
+      {data && tab === 'writing' && <WritingTab rows={writing} reload={load} setToast={setToast} />}
+      {data && tab === 'published' && <PublishedTab rows={published} />}
+      {data && tab === 'ideas' && (
+        <IdeasTab businesses={businesses} biz={biz} setBiz={setBiz} setToast={setToast}
+          onWriteNow={(preset, slug) => setWriter({ preset, slug })} reload={load} />
       )}
+      {data && tab === 'businesses' && <BusinessesTab businesses={businesses} reload={load} setToast={setToast} />}
+
+      {writer && (
+        <WritePost
+          businesses={businesses}
+          defaultBusiness={writer.slug || (biz !== 'all' ? biz : businesses[0]?.slug)}
+          preset={writer.preset}
+          onClose={() => { setWriter(null); load(); }}
+          onDone={() => load()}
+        />
+      )}
+      {toast}
     </div>
   );
 }
 
-const styles = {
-  container: { fontFamily: "'Inter', -apple-system, sans-serif", background: '#0F172A', minHeight: '100vh', color: '#E2E8F0' },
-  header: { background: '#1E293B', borderBottom: '1px solid #334155', padding: '16px 24px' },
-  headerInner: { maxWidth: 1200, margin: '0 auto', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 },
-  logo: { fontSize: 20, fontWeight: 700, color: '#F8FAFC', margin: 0 },
-  bizSelector: { display: 'flex', gap: 4, flexWrap: 'wrap' },
-  bizTab: { border: '1px solid', borderRadius: 6, padding: '6px 14px', fontSize: 13, fontWeight: 600, cursor: 'pointer', transition: 'all 0.15s' },
-  badge: { padding: '4px 12px', borderRadius: 6, fontSize: 13, fontWeight: 600 },
-  main: { maxWidth: 1200, margin: '0 auto', padding: '24px 24px 80px' },
-  card: { background: '#1E293B', borderRadius: 12, padding: 24, marginBottom: 20, border: '1px solid #334155' },
-  cardTitle: { fontSize: 18, fontWeight: 600, color: '#F8FAFC', marginTop: 0, marginBottom: 16 },
-  form: { display: 'flex', flexDirection: 'column', gap: 12 },
-  formRow: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 },
-  formGroup: { display: 'flex', flexDirection: 'column', gap: 4 },
-  label: { fontSize: 13, color: '#94A3B8', fontWeight: 500 },
-  input: { background: '#0F172A', border: '1px solid #334155', borderRadius: 8, padding: '10px 14px', color: '#F8FAFC', fontSize: 14, outline: 'none' },
-  select: { background: '#0F172A', border: '1px solid #334155', borderRadius: 8, padding: '10px 14px', color: '#F8FAFC', fontSize: 14, outline: 'none' },
-  generateBtn: { color: '#fff', border: 'none', borderRadius: 8, padding: '12px 24px', fontSize: 15, fontWeight: 600, cursor: 'pointer', marginTop: 4 },
-  resultBox: { borderRadius: 8, padding: 16, marginTop: 12, fontSize: 14, color: '#D1FAE5', lineHeight: 1.6 },
-  errorBox: { background: '#7F1D1D', borderRadius: 8, padding: 16, marginBottom: 20, fontSize: 14, color: '#FEE2E2', display: 'flex', justifyContent: 'space-between', alignItems: 'center' },
-  dismissBtn: { background: 'none', border: 'none', color: '#FEE2E2', cursor: 'pointer', fontSize: 16 },
-  refreshBtn: { background: '#334155', border: 'none', borderRadius: 6, padding: '6px 14px', color: '#94A3B8', fontSize: 13, cursor: 'pointer' },
-  postsList: { display: 'flex', flexDirection: 'column', gap: 8 },
-  postRow: { background: '#0F172A', borderRadius: 8, padding: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 16, flexWrap: 'wrap' },
-  postInfo: { flex: 1, minWidth: 300 },
-  postMeta: { display: 'flex', gap: 12, marginTop: 8, fontSize: 12, color: '#64748B', flexWrap: 'wrap', alignItems: 'center' },
-  statusBadge: { padding: '2px 8px', borderRadius: 4, fontSize: 11, fontWeight: 600, textTransform: 'uppercase', letterSpacing: 0.5 },
-  postActions: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' },
-  actionBtn: { background: '#334155', border: 'none', borderRadius: 6, padding: '6px 12px', color: '#CBD5E1', fontSize: 13, cursor: 'pointer' },
-  approveBtn: { border: 'none', borderRadius: 6, padding: '6px 12px', color: '#D1FAE5', fontSize: 13, cursor: 'pointer', fontWeight: 600 },
-  rejectBtn: { background: '#7F1D1D', border: 'none', borderRadius: 6, padding: '6px 12px', color: '#FEE2E2', fontSize: 13, cursor: 'pointer' },
-  liveLink: { background: '#1E40AF', borderRadius: 6, padding: '6px 12px', color: '#DBEAFE', fontSize: 13, textDecoration: 'none', fontWeight: 500 },
-  modal: { position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.85)', zIndex: 1000, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 20 },
-  modalContent: { background: '#1E293B', borderRadius: 12, width: '95vw', maxWidth: 1100, height: '90vh', display: 'flex', flexDirection: 'column', overflow: 'hidden' },
-  modalHeader: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '12px 20px', borderBottom: '1px solid #334155' },
-  modalClose: { background: 'none', border: 'none', color: '#94A3B8', fontSize: 20, cursor: 'pointer' },
-  previewFrame: { flex: 1, border: 'none', background: '#fff', width: '100%' },
-  statBox: { background: '#0F172A', borderRadius: 8, padding: '12px 16px', minWidth: 80, textAlign: 'center' },
-  statNum: { fontSize: 22, fontWeight: 700, color: '#F8FAFC' },
-  statLabel: { fontSize: 11, color: '#64748B', marginTop: 2, textTransform: 'capitalize' },
-  recRow: { background: '#0F172A', borderRadius: 8, padding: '12px 16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 },
-  rankBadge: { background: '#334155', color: '#CBD5E1', padding: '2px 6px', borderRadius: 4, fontSize: 11, fontWeight: 700 },
-  useRecBtn: { border: 'none', borderRadius: 6, padding: '8px 14px', fontSize: 13, fontWeight: 600, cursor: 'pointer', whiteSpace: 'nowrap' },
-};
+function Stat({ label, value, note }) {
+  return (
+    <div className="card stat">
+      <div className="stat-label">{label}</div>
+      <div className="stat-value">{value}</div>
+      <div className="stat-note">{note}</div>
+    </div>
+  );
+}
+
+// ── Review ───────────────────────────────────────────────
+
+function ReviewTab({ rows }) {
+  if (!rows.length) {
+    return (
+      <div className="card empty">
+        <h3>Nothing Waiting For Review</h3>
+        <p>When a draft is ready you get a text with a link straight to it.</p>
+      </div>
+    );
+  }
+  return (
+    <div className="grid grid-2">
+      {rows.map(r => (
+        <a key={r.id} href={`/review/${r.id}`} className="card stack" style={{ textDecoration: 'none', gap: 10 }}>
+          <div className="row">
+            {r.business && <span className="chip">{r.business.name}</span>}
+            {r.status === 'revision_needed'
+              ? <span className="chip chip-amber"><span className="dot" />Needs A Look</span>
+              : r.status === 'approved'
+                ? <span className="chip chip-blue"><span className="dot" />Publishing</span>
+                : <span className="chip chip-em"><span className="dot" />Ready</span>}
+            <span className="spacer" />
+            {r.overall !== null && <span className={`small ${scoreClass(r.overall)}`} style={{ fontWeight: 750 }}>{r.overall}/10</span>}
+          </div>
+          <h3 style={{ fontSize: 17 }}>{r.title}</h3>
+          {r.summary && <p className="small muted clamp-3" style={{ margin: 0 }}>{r.summary}</p>}
+          <div className="row tiny muted">
+            <span>{r.word_count ? `${r.word_count.toLocaleString()} words` : ''}</span>
+            <span>{timeAgo(r.updated_at || r.created_at)}</span>
+            {r.problems > 0 && <span className="bad">{r.problems} open issue{r.problems === 1 ? '' : 's'}</span>}
+            <span className="spacer" />
+            <span className="btn btn-sm btn-primary">Review</span>
+          </div>
+        </a>
+      ))}
+    </div>
+  );
+}
+
+// ── Writing ──────────────────────────────────────────────
+
+function WritingTab({ rows, reload, setToast }) {
+  const [busy, setBusy] = useState(null);
+
+  async function nextStep(id) {
+    setBusy(id);
+    try {
+      const res = await api('/api/pipeline', { method: 'POST', body: { action: 'step', postId: id } });
+      setToast(res.post?.status === 'pending' ? `Done. Next: ${STEP_NAMES[res.post.pipeline_step] || 'checking'}.` : 'Draft is ready for review.');
+    } catch (err) { setToast(err.message); }
+    setBusy(null);
+    reload();
+  }
+
+  async function drop(id) {
+    if (!confirm('Delete this draft? It will not be published.')) return;
+    try { await api('/api/review', { method: 'POST', body: { id, action: 'reject', reason: 'Deleted while being written' } }); reload(); }
+    catch (err) { setToast(err.message); }
+  }
+
+  if (!rows.length) {
+    return (
+      <div className="card empty">
+        <h3>Nothing Being Written</h3>
+        <p>Use Write A Post, or add ideas and let the autopilot pick them up.</p>
+      </div>
+    );
+  }
+  return (
+    <div className="card" style={{ padding: '4px 16px' }}>
+      <div className="list">
+        {rows.map(r => (
+          <div className="list-row" key={r.id}>
+            <div className="list-main">
+              <div className="list-title">{r.title}</div>
+              <div className="row tiny muted" style={{ marginTop: 3 }}>
+                {r.business && <span>{r.business.name}</span>}
+                <span>Next: {STEP_NAMES[r.pipeline_step] || 'Checking'}</span>
+                <span>Started {timeAgo(r.created_at)}</span>
+                {r.step_attempts > 0 && <span className="bad">Tried {r.step_attempts}x</span>}
+              </div>
+            </div>
+            <button className="btn btn-sm" disabled={busy === r.id} onClick={() => nextStep(r.id)}>
+              {busy === r.id ? <><span className="spin" /> Running</> : 'Run Next Step'}
+            </button>
+            <button className="btn btn-sm btn-ghost btn-danger" onClick={() => drop(r.id)}>Delete</button>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+// ── Published ────────────────────────────────────────────
+
+function PublishedTab({ rows }) {
+  if (!rows.length) {
+    return <div className="card empty"><h3>No Farm Posts Published Recently</h3><p>Posts you approve show up here with their Search Console numbers.</p></div>;
+  }
+  return (
+    <div className="card" style={{ padding: 6 }}>
+      <div className="table-scroll">
+        <table className="data">
+          <thead>
+            <tr><th>Post</th><th>Business</th><th>Published</th><th className="num">Clicks</th><th className="num">Impressions</th><th className="num">Avg Position</th></tr>
+          </thead>
+          <tbody>
+            {rows.map(p => (
+              <tr key={p.id}>
+                <td style={{ minWidth: 260 }}><a href={p.url} target="_blank" rel="noreferrer" style={{ fontWeight: 650 }}>{p.title}</a></td>
+                <td className="muted">{p.business?.name}</td>
+                <td className="muted" style={{ whiteSpace: 'nowrap' }}>{p.publish_date}</td>
+                <td className="num">{p.clicks ?? '-'}</td>
+                <td className="num">{p.impressions ?? '-'}</td>
+                <td className="num">{p.position ?? '-'}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+// ── Ideas ────────────────────────────────────────────────
+
+function IdeasTab({ businesses, biz, setBiz, setToast, onWriteNow, reload }) {
+  const slug = biz === 'all' ? businesses[0]?.slug : biz;
+  const current = businesses.find(b => b.slug === slug);
+  const [ideas, setIdeas] = useState(null);
+  const [keyword, setKeyword] = useState('');
+  const [postType, setPostType] = useState('guide');
+  const [notes, setNotes] = useState('');
+  const [busy, setBusy] = useState('');
+
+  const load = useCallback(async () => {
+    if (!slug) return;
+    try { setIdeas((await api(`/api/ideas?business=${slug}`)).ideas); }
+    catch (err) { setToast(err.message); }
+  }, [slug, setToast]);
+  useEffect(() => { setIdeas(null); load(); }, [load]);
+
+  async function act(body, msg) {
+    setBusy(body.action + (body.id || ''));
+    try { const r = await api('/api/ideas', { method: 'POST', body }); if (msg) setToast(typeof msg === 'function' ? msg(r) : msg); await load(); reload(); }
+    catch (err) { setToast(err.message); }
+    setBusy('');
+  }
+
+  async function add(e) {
+    e.preventDefault();
+    if (!keyword.trim()) return;
+    await act({ action: 'add', businessSlug: slug, keyword, postType, notes }, 'Idea added. The autopilot writes ideas in order.');
+    setKeyword(''); setNotes('');
+  }
+
+  const upNext = (ideas || []).filter(i => ['pending', 'generating', 'in_review'].includes(i.status));
+  const suggested = (ideas || []).filter(i => i.status === 'queued');
+  const typeLabel = (v) => POST_TYPES.find(p => p.value === v)?.label || v;
+
+  return (
+    <div className="stack" style={{ gap: 14 }}>
+      <div className="card">
+        <div className="row-between" style={{ marginBottom: 12 }}>
+          <div>
+            <h3>Add An Idea</h3>
+            <div className="small muted">The autopilot only writes from this list{current?.allow_ai_topics ? ', then picks its own topics' : ''}.</div>
+          </div>
+          {biz === 'all' && (
+            <Select value={slug} onChange={setBiz} ariaLabel="Business" style={{ minWidth: 200 }}
+              options={businesses.map(b => ({ value: b.slug, label: b.name }))} />
+          )}
+        </div>
+        <form onSubmit={add} className="grid" style={{ gridTemplateColumns: 'minmax(0,2fr) minmax(0,1fr)', gap: 12 }}>
+          <div className="field">
+            <label className="label" htmlFor="idea-kw">Topic Or Search Phrase</label>
+            <input id="idea-kw" className="input" value={keyword} onChange={e => setKeyword(e.target.value)} placeholder="What should the post answer?" />
+          </div>
+          <div className="field">
+            <span className="label">Type Of Post</span>
+            <Select value={postType} onChange={setPostType} options={POST_TYPES} ariaLabel="Type of post" />
+          </div>
+          <div className="field" style={{ gridColumn: '1 / -1' }}>
+            <label className="label" htmlFor="idea-notes">Notes For The Writer (Optional)</label>
+            <input id="idea-notes" className="input" value={notes} onChange={e => setNotes(e.target.value)} placeholder="Angle, real numbers, stories, what to avoid" />
+          </div>
+          <div className="row" style={{ gridColumn: '1 / -1', justifyContent: 'flex-end' }}>
+            <button type="button" className="btn" disabled={!keyword.trim()} onClick={() => onWriteNow({ keyword, postType, notes }, slug)}>Write It Now</button>
+            <button className="btn btn-primary" disabled={!keyword.trim() || busy === 'add'}>Add To Ideas</button>
+          </div>
+        </form>
+      </div>
+
+      <div className="grid grid-2">
+        <div className="card">
+          <div className="row-between" style={{ marginBottom: 6 }}>
+            <h3>Up Next</h3>
+            <span className="chip">{upNext.length}</span>
+          </div>
+          {!ideas ? <div className="empty"><span className="spin" /></div> : !upNext.length ? (
+            <p className="small muted">No ideas yet for {current?.name}. Add one above or keep a suggestion.</p>
+          ) : (
+            <div className="list">
+              {upNext.map(i => (
+                <div className="list-row" key={i.id}>
+                  <div className="list-main">
+                    <div className="list-title">{i.title_suggestion || i.target_keyword}</div>
+                    <div className="row tiny muted" style={{ marginTop: 3 }}>
+                      <span>{typeLabel(i.post_type)}</span>
+                      {i.status !== 'pending' && <span className="chip chip-em">{i.status === 'in_review' ? 'In Review' : 'Being Written'}</span>}
+                    </div>
+                  </div>
+                  {i.status === 'pending' && (
+                    <>
+                      <button className="btn btn-sm" onClick={() => onWriteNow({ keyword: i.target_keyword, postType: i.post_type, notes: i.notes || '', title: i.title_suggestion, queueId: i.id }, slug)}>Write Now</button>
+                      <button className="btn btn-sm btn-ghost btn-danger" disabled={busy === 'delete' + i.id} onClick={() => act({ action: 'delete', id: i.id })}>Remove</button>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="card">
+          <div className="row-between" style={{ marginBottom: 6 }}>
+            <h3>Suggested</h3>
+            <button className="btn btn-sm" disabled={busy === 'suggest'} onClick={() => act({ action: 'suggest', businessSlug: slug, count: 5 }, r => r.added ? `${r.added} suggestions added.` : 'No new suggestions found.')}>
+              {busy === 'suggest' ? <><span className="spin" /> Thinking</> : 'Suggest 5 Ideas'}
+            </button>
+          </div>
+          {!ideas ? <div className="empty"><span className="spin" /></div> : !suggested.length ? (
+            <p className="small muted">Suggestions come from what this site already ranks for and the gaps around it. Keep the ones you like.</p>
+          ) : (
+            <div className="list">
+              {suggested.map(i => (
+                <div className="list-row" key={i.id}>
+                  <div className="list-main">
+                    <div className="list-title">{i.title_suggestion || i.target_keyword}</div>
+                    {i.notes && <div className="tiny muted clamp-3" style={{ marginTop: 3 }}>{i.notes}</div>}
+                  </div>
+                  <button className="btn btn-sm btn-primary" onClick={() => act({ action: 'keep', id: i.id })}>Keep</button>
+                  <button className="btn btn-sm btn-ghost btn-danger" onClick={() => act({ action: 'delete', id: i.id })}>Drop</button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Businesses ───────────────────────────────────────────
+
+function BusinessesTab({ businesses, reload, setToast }) {
+  const [testing, setTesting] = useState(false);
+  async function testText() {
+    setTesting(true);
+    try { await api('/api/test-text', { method: 'POST' }); setToast('Test text sent. Check your phone.'); }
+    catch (err) { setToast(err.message); }
+    setTesting(false);
+  }
+  return (
+    <div className="stack" style={{ gap: 14 }}>
+      <div className="card row-between">
+        <div>
+          <h3>Review Texts</h3>
+          <div className="small muted">Every finished draft texts you a link to its review page. Send a test to make sure they reach you.</div>
+        </div>
+        <button className="btn" onClick={testText} disabled={testing}>{testing ? 'Sending...' : 'Send Test Text'}</button>
+      </div>
+      <div className="grid grid-2">
+        {businesses.map(b => <BusinessCard key={b.slug} b={b} reload={reload} setToast={setToast} />)}
+      </div>
+    </div>
+  );
+}
+
+function BusinessCard({ b, reload, setToast }) {
+  const [form, setForm] = useState({
+    active: b.active !== false,
+    allow_ai_topics: !!b.allow_ai_topics,
+    max_waiting_review: b.max_waiting_review ?? 2,
+    max_posts_per_month: b.max_posts_per_month ?? 4,
+    knowledge_url: b.knowledge_url || '',
+  });
+  const [saving, setSaving] = useState(false);
+  const [kb, setKb] = useState(null);
+  const dirty = useMemo(() => (
+    form.active !== (b.active !== false) || form.allow_ai_topics !== !!b.allow_ai_topics ||
+    String(form.max_waiting_review) !== String(b.max_waiting_review ?? 2) ||
+    String(form.max_posts_per_month) !== String(b.max_posts_per_month ?? 4) ||
+    form.knowledge_url !== (b.knowledge_url || '')
+  ), [form, b]);
+  const set = (k) => (v) => setForm(f => ({ ...f, [k]: v }));
+
+  async function save() {
+    setSaving(true);
+    try { await api('/api/businesses', { method: 'POST', body: { slug: b.slug, ...form } }); setToast(`${b.name} saved.`); reload(); }
+    catch (err) { setToast(err.message); }
+    setSaving(false);
+  }
+  async function checkKb() {
+    setKb('checking');
+    try { setKb(await api(`/api/businesses?knowledge=${b.slug}`)); }
+    catch (err) { setKb({ connected: false, error: err.message }); }
+  }
+
+  return (
+    <div className="card stack" style={{ gap: 14 }}>
+      <div className="row-between">
+        <div style={{ minWidth: 0 }}>
+          <h3>{b.name}</h3>
+          <a className="small muted" href={`https://${b.domain}/blog`} target="_blank" rel="noreferrer">{b.domain}</a>
+        </div>
+        <div className="row tiny">
+          <span className="chip">{b.waiting} waiting</span>
+          <span className="chip">{b.writing} writing</span>
+          <span className="chip">{b.ideas_ready} ideas</span>
+        </div>
+      </div>
+
+      <div className="grid grid-2" style={{ gap: 12 }}>
+        <div className="field">
+          <span className="label">Autopilot</span>
+          <Seg value={form.active} onChange={set('active')} choices={[{ value: true, label: 'On' }, { value: false, label: 'Off' }]} />
+        </div>
+        <div className="field">
+          <span className="label">Let AI Pick Topics</span>
+          <Seg value={form.allow_ai_topics} onChange={set('allow_ai_topics')} choices={[{ value: true, label: 'Yes' }, { value: false, label: 'Only My Ideas' }]} />
+        </div>
+        <div className="field">
+          <label className="label" htmlFor={`w-${b.slug}`}>Max Drafts Waiting For You</label>
+          <input id={`w-${b.slug}`} className="input input-num" type="number" min={0} max={20} value={form.max_waiting_review} onChange={e => set('max_waiting_review')(e.target.value)} />
+        </div>
+        <div className="field">
+          <label className="label" htmlFor={`m-${b.slug}`}>Max New Drafts Per 30 Days</label>
+          <input id={`m-${b.slug}`} className="input input-num" type="number" min={0} max={60} value={form.max_posts_per_month} onChange={e => set('max_posts_per_month')(e.target.value)} />
+        </div>
+      </div>
+
+      <div className="field">
+        <label className="label" htmlFor={`k-${b.slug}`}>Product Knowledge Source</label>
+        <div className="row" style={{ flexWrap: 'nowrap' }}>
+          <input id={`k-${b.slug}`} className="input" placeholder="https:// link to the official knowledge (optional)" value={form.knowledge_url} onChange={e => set('knowledge_url')(e.target.value)} />
+          <button className="btn btn-sm" onClick={checkKb} disabled={!b.knowledge_url}>Check</button>
+        </div>
+        <div className="tiny muted" style={{ marginTop: 6 }}>
+          {kb === 'checking' ? 'Checking...' :
+            kb ? (kb.connected ? <span className="good">Connected, {Math.round(kb.chars / 1000)}k characters of product facts.</span> : <span className="bad">{kb.error || 'Not reachable right now.'}</span>) :
+            b.knowledge_url ? 'Every draft is written and fact-checked against this.' : 'No source. Drafts use the brand kit for product facts.'}
+        </div>
+      </div>
+
+      <div className="row-between">
+        <span className="tiny muted">{b.started_30d} drafts started in the last 30 days</span>
+        <button className="btn btn-primary btn-sm" disabled={!dirty || saving} onClick={save}>{saving ? 'Saving...' : 'Save'}</button>
+      </div>
+    </div>
+  );
+}
