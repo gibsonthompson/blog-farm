@@ -8,6 +8,7 @@ const TABS = [
   { key: 'writing', label: 'Writing' },
   { key: 'published', label: 'Published' },
   { key: 'ideas', label: 'Ideas' },
+  { key: 'health', label: 'SEO Health' },
   { key: 'businesses', label: 'Businesses' },
 ];
 
@@ -86,6 +87,7 @@ export default function Dashboard() {
         <IdeasTab businesses={businesses} biz={biz} setBiz={setBiz} setToast={setToast}
           onWriteNow={(preset, slug) => setWriter({ preset, slug })} reload={load} />
       )}
+      {data && tab === 'health' && <HealthTab biz={biz} setToast={setToast} />}
       {data && tab === 'businesses' && <BusinessesTab businesses={businesses} reload={load} setToast={setToast} />}
 
       {writer && (
@@ -472,6 +474,198 @@ function BusinessCard({ b, reload, setToast }) {
         <span className="tiny muted">{b.started_30d} drafts started in the last 30 days</span>
         <button className="btn btn-primary btn-sm" disabled={!dirty || saving} onClick={save}>{saving ? 'Saving...' : 'Save'}</button>
       </div>
+    </div>
+  );
+}
+
+
+// ── SEO Health ───────────────────────────────────────────
+// The weekly SEO rulebook (what search engines reward right now), the weekly
+// crawl audit of every live blog URL, and the weekly "what ranks now" research.
+
+const ISSUE_LABELS = {
+  status: 'Bad Status', noindex: 'Noindex', title_missing: 'No Title', title_long: 'Title Too Long', title_duplicate: 'Duplicate Title',
+  desc_missing: 'No Description', desc_long: 'Description Too Long', desc_short: 'Description Too Short',
+  h1_missing: 'No H1', h1_multiple: 'Several H1s', canonical_missing: 'No Canonical', canonical_other: 'Canonical Elsewhere',
+  schema_article: 'No Article Schema', schema_breadcrumb: 'No Breadcrumbs', schema_faq: 'No FAQ Schema', schema_invalid: 'Broken Schema',
+  faq_missing: 'No FAQ', faq_short: 'Short FAQ', author: 'No Author', date_modified: 'No Updated Date',
+  internal_links: 'Few Internal Links', thin: 'Thin Content', fetch: 'Did Not Load',
+};
+
+function HealthTab({ biz, setToast }) {
+  const [h, setH] = useState(null);
+  const [busy, setBusy] = useState('');
+  const [open, setOpen] = useState(null); // business slug whose page list is open
+  const [showRules, setShowRules] = useState(false);
+
+  const load = useCallback(async () => {
+    try { setH(await api(`/api/health?business=${encodeURIComponent(biz)}`)); }
+    catch (err) { setToast(err.message); }
+  }, [biz, setToast]);
+  useEffect(() => { load(); }, [load]);
+
+  async function run(key, url, done) {
+    setBusy(key);
+    try {
+      const res = await api(url);
+      setToast(res.skipped || done(res));
+      await load();
+    } catch (err) { setToast(err.message); }
+    setBusy('');
+  }
+
+  if (!h) return <div className="card empty"><span className="spin" /></div>;
+  const rb = h.rulebook;
+  const audits = h.audits || [];
+
+  return (
+    <div className="grid" style={{ gap: 14 }}>
+      <div className="grid grid-2">
+        <div className="card">
+          <div className="row-between">
+            <h3>This Week&apos;s SEO Rulebook</h3>
+            <button className="btn btn-sm" disabled={!!busy} onClick={() => run('rulebook', '/api/cron/seo-research?job=rulebook&force=1', r => `Rulebook refreshed: ${r.rules} rules`)}>
+              {busy === 'rulebook' ? <><span className="spin" /> Researching</> : 'Refresh Now'}
+            </button>
+          </div>
+          {!rb ? (
+            <p className="small muted" style={{ marginTop: 8 }}>Not researched yet. It refreshes every Monday, or press Refresh Now (takes a minute or two).</p>
+          ) : (
+            <>
+              <p className="tiny muted" style={{ marginTop: 4 }}>Researched {timeAgo(rb.createdAt)}. Every new draft and every editor check follows it.</p>
+              <p className="small" style={{ marginTop: 8 }}>{rb.summary}</p>
+              {(rb.changes || []).length > 0 && (
+                <div className="notice notice-amber small" style={{ marginTop: 10 }}>
+                  <strong>Changed since last week:</strong>
+                  <ul style={{ margin: '6px 0 0 18px' }}>{rb.changes.map((c, i) => <li key={i}>{c}</li>)}</ul>
+                </div>
+              )}
+              <div className="row" style={{ marginTop: 10 }}>
+                <span className="chip">Title {h.limits.title_max_chars} Max</span>
+                <span className="chip">Description {h.limits.meta_desc_min} to {h.limits.meta_desc_max}</span>
+                <span className="chip">FAQ {h.limits.faq_min_questions}+ Questions</span>
+                <span className="chip">{h.limits.min_internal_links}+ Internal Links</span>
+                <button className="btn btn-sm btn-ghost" onClick={() => setShowRules(v => !v)}>{showRules ? 'Hide Rules' : `Show All ${rb.rules.length} Rules`}</button>
+              </div>
+              {showRules && (
+                <div className="list" style={{ marginTop: 8 }}>
+                  {rb.rules.map((r, i) => (
+                    <div className="list-row" key={i} style={{ alignItems: 'flex-start' }}>
+                      <span className="chip chip-em" style={{ textTransform: 'capitalize' }}>{String(r.area || '').replace(/_/g, ' ')}</span>
+                      <div className="list-main">
+                        <div className="small" style={{ fontWeight: 600 }}>{r.rule}</div>
+                        <div className="tiny muted">{r.why}{r.source_url && <> <a href={r.source_url} target="_blank" rel="noreferrer">Source</a></>}</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        <div className="card">
+          <div className="row-between">
+            <h3>What Ranks Right Now</h3>
+            {biz !== 'all' && (
+              <button className="btn btn-sm" disabled={!!busy} onClick={() => run('serp', `/api/cron/seo-research?job=serp&business=${encodeURIComponent(biz)}`, r => `Researched ${r.saved || 0} search phrases`)}>
+                {busy === 'serp' ? <><span className="spin" /> Researching</> : 'Research Now'}
+              </button>
+            )}
+          </div>
+          <p className="tiny muted" style={{ marginTop: 4 }}>Each week the top results are checked for upcoming topics and the queries already bringing impressions. The writer reads the latest check for its topic.</p>
+          {!(h.serp || []).length ? (
+            <p className="small muted" style={{ marginTop: 10 }}>No research yet. It runs daily for whichever business is due, so every business gets a fresh check each week.</p>
+          ) : (
+            <div className="list" style={{ marginTop: 6, maxHeight: 420, overflowY: 'auto' }}>
+              {h.serp.map(s => (
+                <div className="list-row" key={s.id} style={{ alignItems: 'flex-start' }}>
+                  <div className="list-main">
+                    <div className="list-title">{s.keyword}</div>
+                    <div className="row tiny muted" style={{ marginTop: 2 }}>
+                      {s.business && <span>{s.business.name}</span>}
+                      <span>{s.source === 'search_console' ? 'From Search Console' : 'Upcoming Topic'}</span>
+                      {s.recommended_format && <span>Best format: {s.recommended_format}</span>}
+                      <span>{timeAgo(s.created_at)}</span>
+                    </div>
+                    {s.angle && <div className="small" style={{ marginTop: 4 }}>{s.angle}</div>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {!audits.length && <div className="card empty"><h3>No Businesses</h3></div>}
+      <div className="grid grid-2">
+        {audits.map(a => (
+          <div className="card" key={a.business.slug}>
+            <div className="row-between">
+              <div>
+                <h3>{a.business.name}</h3>
+                <div className="tiny muted">{a.runAt ? `Crawled ${timeAgo(a.runAt)}, ${a.pageCount} blog pages` : 'Not crawled yet'}</div>
+              </div>
+              <div className="row">
+                {a.averageScore !== null && a.averageScore !== undefined && (
+                  <span className={`chip ${a.averageScore >= 85 ? 'chip-em' : a.averageScore >= 65 ? 'chip-amber' : 'chip-red'}`}>Score {a.averageScore}</span>
+                )}
+                <button className="btn btn-sm" disabled={!!busy} onClick={() => run(`audit-${a.business.slug}`, `/api/cron/seo-audit?business=${encodeURIComponent(a.business.slug)}`, r => `Crawled ${r.pages} pages, ${r.errors} errors`)}>
+                  {busy === `audit-${a.business.slug}` ? <><span className="spin" /> Crawling</> : 'Crawl Now'}
+                </button>
+              </div>
+            </div>
+            {a.runAt && (
+              <>
+                <div className="row" style={{ marginTop: 10 }}>
+                  <span className={`chip ${a.errors ? 'chip-red' : 'chip-em'}`}>{a.errors} Errors</span>
+                  <span className={`chip ${a.warnings ? 'chip-amber' : 'chip-em'}`}>{a.warnings} Warnings</span>
+                  {a.topIssues.map(t => <span className="chip" key={t.code}>{ISSUE_LABELS[t.code] || t.code} x{t.n}</span>)}
+                </div>
+                <button className="btn btn-sm btn-ghost" style={{ marginTop: 8 }} onClick={() => setOpen(open === a.business.slug ? null : a.business.slug)}>
+                  {open === a.business.slug ? 'Hide Pages' : 'Show Pages, Worst First'}
+                </button>
+              </>
+            )}
+          </div>
+        ))}
+      </div>
+
+      {open && (() => {
+        const a = audits.find(x => x.business.slug === open);
+        if (!a) return null;
+        return (
+          <div className="card" style={{ padding: 6 }}>
+            <div className="table-scroll">
+              <table className="data">
+                <thead>
+                  <tr><th>Page</th><th className="num">Score</th><th>Problems</th><th className="num">Title</th><th className="num">Description</th><th>Schema</th><th className="num">Words</th><th className="num">Links</th></tr>
+                </thead>
+                <tbody>
+                  {a.pages.map(p => (
+                    <tr key={p.url}>
+                      <td style={{ minWidth: 240 }}><a href={p.url} target="_blank" rel="noreferrer" style={{ fontWeight: 650 }}>{p.url.replace(/^https?:\/\/[^/]+/, '')}</a></td>
+                      <td className="num"><span className={p.score >= 85 ? 'good' : p.score >= 65 ? 'ok' : 'bad'}>{p.score}</span></td>
+                      <td style={{ minWidth: 260 }}>
+                        {(p.issues || []).length === 0 ? <span className="tiny muted">None</span> : (
+                          <div className="row" style={{ gap: 4 }}>
+                            {(p.issues || []).map((i, k) => <span key={k} title={i.message} className={`chip ${i.level === 'error' ? 'chip-red' : 'chip-amber'}`}>{ISSUE_LABELS[i.code] || i.code}</span>)}
+                          </div>
+                        )}
+                      </td>
+                      <td className="num">{p.title_len ?? '-'}</td>
+                      <td className="num">{p.desc_len ?? '-'}</td>
+                      <td className="tiny muted">{(p.schema_types || []).filter(t => !['Organization', 'Person', 'ImageObject', 'ListItem', 'WebPage', 'Question', 'Answer', 'Blog'].includes(t)).join(', ') || '-'}</td>
+                      <td className="num">{p.word_count ?? '-'}</td>
+                      <td className="num">{p.internal_links ?? '-'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

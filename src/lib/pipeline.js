@@ -1,4 +1,5 @@
 import supabase from './supabase.js';
+import { latestRulebook, limitsFrom } from './seo-research.js';
 import {
   runResearch, writeContent, reviseContent, wrapInTemplate,
   sanitizeGeneratedHtml, injectFaqSchema, loadBusinessContext,
@@ -299,6 +300,21 @@ function extractBody(output) {
   return html;
 }
 
+function seoHardChecks(html, metadata, limits) {
+  const out = [];
+  const title = String(metadata.title || '').trim();
+  const desc = String(metadata.meta_description || '').trim();
+  if (!title) out.push('No title in the metadata');
+  else if (title.length > limits.title_max_chars) out.push(`Title is ${title.length} characters; shorten it to ${limits.title_max_chars} or less without losing the topic`);
+  if (!desc) out.push('No meta description in the metadata');
+  else if (desc.length > limits.meta_desc_max || desc.length < limits.meta_desc_min) out.push(`Meta description is ${desc.length} characters; make it ${limits.meta_desc_min} to ${limits.meta_desc_max}`);
+  const body = String(html || '');
+  const faqAt = body.search(/class="[^"]*faq-section|id="faq"/i);
+  const faqQs = faqAt >= 0 ? (body.slice(faqAt).match(/<h3[^>]*>[\s\S]*?\?\s*<\/h3>/gi) || []).length : 0;
+  if (limits.faq_min_questions > 0 && faqQs < limits.faq_min_questions) out.push(`FAQ section needs at least ${limits.faq_min_questions} real questions (found ${faqQs}); add <div class="faq-section" id="faq"> with h3 questions near the end`);
+  return out;
+}
+
 async function prepareForSite(source, post, biz) {
   const metadata = extractMetadata(source, post);
   // Keep the slug the draft started with unless the writer's slug is clearly better
@@ -324,6 +340,10 @@ async function prepareForSite(source, post, biz) {
     errors.push(...(check.errors || []).map(e => e.message || String(e)));
     warnings.push(...(check.warnings || []).map(w => w.message || String(w)));
   }
+
+  // The rulebook's hard limits (refreshed weekly). Failing one sends the draft
+  // through the automatic fix step before Gibson sees it.
+  errors.push(...seoHardChecks(html, metadata, limitsFrom(await latestRulebook().catch(() => null))));
 
   try {
     const dup = await validatePostUniqueness(biz.id, metadata.title, metadata.primary_keyword || post.primary_keyword, slug, { excludeId: post.id });

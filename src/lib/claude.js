@@ -3,6 +3,7 @@ import supabase from './supabase.js';
 import { getWinningPatternsForPrompt } from './performance.js';
 import { MODELS, WEB_SEARCH_TOOL, thinking, responseText, parseJsonReply } from './models.js';
 import { getKnowledge, knowledgeBlock } from './knowledge.js';
+import { rulebookBlock, serpBlock } from './seo-research.js';
 import {
   CALLBIRD_BLOG_CSS,
   CALLBIRD_NAV_HTML,
@@ -225,7 +226,7 @@ Available building blocks (use when they help, not by default):
 - <div class="table-wrap"><table>...</table></div>  for comparisons, prices, options.
 - <div class="callout">...</div>  one important tip or warning.
 - <div class="cta-box">...</div>  at most one, near the end.
-- <div class="faq-section"><div class="faq-item"><h3>Question?</h3><p>Answer that stands alone.</p></div></div>  3 to 5 real questions people ask, only if there are real ones left.
+- <div class="faq-section" id="faq"><h2 id="faq-heading">Frequently Asked Questions</h2><div class="faq-item"><h3>Question?</h3><p>Answer that stands alone.</p></div></div>  REQUIRED near the end: 3 to 5 real questions readers ask that the body did not already answer word for word, each answer 40 to 80 words and complete on its own (AI answer engines quote these).
 - <div class="key-takeaways"><strong>Key takeaways:</strong><ul><li>...</li></ul></div>  optional closing summary for longer posts.
 
 Internal links: <a href="LINK_PREFIX{slug}LINK_SUFFIX">descriptive text</a>. External: <a href="URL" target="_blank">descriptive text</a>.
@@ -257,6 +258,9 @@ export async function writeContent(opts) {
 
   const existingList = existingPosts.map(p => `- "${p.title}" -> ${links.prefix}${p.slug}${links.suffix}`).join('\n');
   const serviceLinks = JSON.stringify(brandKit?.internal_link_targets || [], null, 2);
+  // Weekly research: current search guidance, and what ranks now for this topic.
+  const seoRules = await rulebookBlock().catch(() => '');
+  const rankingNow = await serpBlock(biz.id, targetKeyword).catch(() => '');
 
   const role = author.isOrg
     ? `You write for ${author.name}. You know this subject from doing the work, and you write to help the reader, not to fill a keyword slot.`
@@ -284,6 +288,10 @@ ${(brandKit.donts || []).map(d => `Don't: ${d}`).join('\n')}
 ${feedback}
 
 ${performance}
+
+${seoRules}
+
+${rankingNow}
 
 <research>
 What the searcher wants: ${research.search_intent || 'Work it out from the topic.'}

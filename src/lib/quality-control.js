@@ -3,6 +3,7 @@ import supabase from './supabase.js';
 import { MODELS, thinking, responseText, parseJsonReply } from './models.js';
 import { getKnowledge } from './knowledge.js';
 import { authorFor } from './claude.js';
+import { rulebookBlock } from './seo-research.js';
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
@@ -42,6 +43,8 @@ export async function runQualityControl(postId, business, brandKit) {
     ? `=== OFFICIAL PRODUCT KNOWLEDGE (the truth about ${companyName}) ===\n${knowledgeText}`
     : `=== WHAT WE KNOW ABOUT ${companyName.toUpperCase()} ===\n${brandKit?.company_description || ''}\n\nPricing: ${brandKit?.pricing_info || 'not provided'}\n\nOffers:\n${(brandKit?.value_propositions || []).map(v => `- ${v}`).join('\n')}`;
 
+  const seoRules = await rulebookBlock().catch(() => '');
+
   const response = await anthropic.messages.create({
     model: MODELS.QC,
     max_tokens: 12000,
@@ -55,6 +58,9 @@ export async function runQualityControl(postId, business, brandKit) {
 ${(brandKit?.dos || []).map(d => `Do: ${d}`).join('\n')}
 ${(brandKit?.donts || []).map(d => `Don't: ${d}`).join('\n')}
 Expected author: ${author.name}${author.isOrg ? ' (organization)' : ''}
+
+=== CURRENT SEARCH GUIDANCE (score "seo" against this) ===
+${seoRules}
 
 === THE DRAFT ===
 Title: ${post.title}
