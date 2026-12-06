@@ -134,12 +134,12 @@ export async function auditBusiness(biz) {
       try {
         const first = await get(url, { redirect: 'manual' });
         if (first.status >= 300 && first.status < 400) {
-          rows.push({ run_at: runAt, business_id: biz.id, url, status_code: first.status, score: 40, issues: [{ level: 'error', code: 'status', message: `Redirects (${first.status}) to ${first.location || 'another URL'}; list the final URL in the sitemap instead` }] });
+          rows.push({ run_at: runAt, business_id: biz.id, url, status_code: first.status, schema_types: [], score: 40, issues: [{ level: 'error', code: 'status', message: `Redirects (${first.status}) to ${first.location || 'another URL'}; list the final URL in the sitemap instead` }] });
           continue;
         }
         rows.push({ run_at: runAt, business_id: biz.id, url, ...checkPage(url, first.body, first.status, limits) });
       } catch (err) {
-        rows.push({ run_at: runAt, business_id: biz.id, url, status_code: null, score: 0, issues: [{ level: 'error', code: 'fetch', message: `Could not load: ${err.message}` }] });
+        rows.push({ run_at: runAt, business_id: biz.id, url, status_code: null, schema_types: [], score: 0, issues: [{ level: 'error', code: 'fetch', message: `Could not load: ${err.message}` }] });
       }
     }
   }

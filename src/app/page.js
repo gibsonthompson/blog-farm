@@ -584,7 +584,7 @@ function HealthTab({ biz, setToast }) {
                     <div className="list-title">{s.keyword}</div>
                     <div className="row tiny muted" style={{ marginTop: 2 }}>
                       {s.business && <span>{s.business.name}</span>}
-                      <span>{s.source === 'search_console' ? 'From Search Console' : 'Upcoming Topic'}</span>
+                      <span>{s.source === 'search_console' ? 'From Search Console' : s.source === 'recent_post' ? 'Recent Post' : 'Upcoming Topic'}</span>
                       {s.recommended_format && <span>Best format: {s.recommended_format}</span>}
                       <span>{timeAgo(s.created_at)}</span>
                     </div>

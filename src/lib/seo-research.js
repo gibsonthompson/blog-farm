@@ -149,6 +149,15 @@ async function keywordsFor(biz, max = 8) {
     queries.sort((a, b) => (b.impressions || 0) - (a.impressions || 0));
     for (const q of queries) add(q.query, 'search_console');
   }
+  // Nothing queued and no Search Console data yet (new or static sites): use
+  // the main keywords of its most recent posts, so every business gets checked.
+  if (out.length < 3) {
+    const { data: recent } = await supabase.from('blog_generated_posts')
+      .select('primary_keyword').eq('business_id', biz.id)
+      .in('status', ['published', 'awaiting_review'])
+      .order('created_at', { ascending: false }).limit(10);
+    for (const r of recent || []) add(r.primary_keyword, 'recent_post');
+  }
   return out;
 }
 

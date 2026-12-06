@@ -46,10 +46,17 @@ export async function GET(request) {
           ages.push({ b, at: lastRow ? Date.parse(lastRow.created_at) : 0 });
         }
         ages.sort((a, b) => a.at - b.at);
-        const due = ages.find(a => Date.now() - a.at > 6 * 864e5);
-        biz = due?.b || null;
+        // Every business that is due, oldest first. One with nothing to research
+        // is passed over so it cannot block the rest of the week.
+        const due = ages.filter(a => Date.now() - a.at > 6 * 864e5).map(a => a.b);
+        for (const b of due) {
+          const result = await researchSerps(b);
+          await log('seo-research:serp', result, t0);
+          if (result.keywords > 0) return NextResponse.json({ success: true, ...result });
+        }
+        return NextResponse.json({ success: true, skipped: due.length ? 'No search phrases to research for the businesses that are due' : 'Every active business was researched in the last 6 days' });
       }
-      if (!biz) return NextResponse.json({ success: true, skipped: 'Every active business was researched in the last 6 days' });
+      if (!biz) return NextResponse.json({ error: 'Business not found' }, { status: 404 });
       const result = await researchSerps(biz);
       await log('seo-research:serp', result, t0);
       return NextResponse.json({ success: true, ...result });
