@@ -457,6 +457,7 @@ function BusinessCard({ b, reload, setToast }) {
         </div>
       </div>
 
+      {b.kind === 'local_service' ? <LocalKnowledge b={b} setToast={setToast} /> : (
       <div className="field">
         <label className="label" htmlFor={`k-${b.slug}`}>Product Knowledge Source</label>
         <div className="row" style={{ flexWrap: 'nowrap' }}>
@@ -469,11 +470,110 @@ function BusinessCard({ b, reload, setToast }) {
             b.knowledge_url ? 'Every draft is written and fact-checked against this.' : 'No source. Drafts use the brand kit for product facts.'}
         </div>
       </div>
+      )}
 
       <div className="row-between">
         <span className="tiny muted">{b.started_30d} drafts started in the last 30 days</span>
         <button className="btn btn-primary btn-sm" disabled={!dirty || saving} onClick={save}>{saving ? 'Saving...' : 'Save'}</button>
       </div>
+    </div>
+  );
+}
+
+
+// ── Business knowledge (local service businesses) ─────────
+// The website is read automatically (daily, and before drafts when it is over
+// 6 hours old). Google posts, offers and owner notes are added here.
+
+const NOTE_SOURCES = [
+  { value: 'gbp_post', label: 'Google Post', chip: 'chip-blue' },
+  { value: 'offer', label: 'Offer', chip: 'chip-amber' },
+  { value: 'owner', label: 'Owner Note', chip: 'chip-em' },
+  { value: 'website', label: 'Website Change', chip: '' },
+];
+
+function LocalKnowledge({ b, setToast }) {
+  const [data, setData] = useState(null);
+  const [busy, setBusy] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [note, setNote] = useState({ source: 'gbp_post', title: '', body: '', ends_on: '' });
+
+  const load = useCallback(async () => {
+    try { setData(await api(`/api/knowledge?business=${b.slug}`)); } catch (err) { setData({ error: err.message }); }
+  }, [b.slug]);
+  useEffect(() => { load(); }, [load]);
+
+  async function post(body, label) {
+    setBusy(label);
+    try { setData(await api('/api/knowledge', { method: 'POST', body: { business: b.slug, ...body } })); return true; }
+    catch (err) { setToast(err.message); return false; }
+    finally { setBusy(''); }
+  }
+  async function add() {
+    if (await post({ action: 'add', ...note }, 'add')) {
+      setNote({ source: note.source, title: '', body: '', ends_on: '' });
+      setAdding(false);
+      setToast('Added. Every new draft for this business will use it.');
+    }
+  }
+
+  const site = data?.site;
+  const notes = data?.notes || [];
+  const src = (v) => NOTE_SOURCES.find(x => x.value === v) || NOTE_SOURCES[2];
+
+  return (
+    <div className="field">
+      <div className="row-between" style={{ marginBottom: 8 }}>
+        <span className="label" style={{ margin: 0 }}>Business Knowledge</span>
+        <div className="row" style={{ gap: 8 }}>
+          <button className="btn btn-sm" onClick={() => post({ action: 'refresh' }, 'refresh')} disabled={!!busy}>{busy === 'refresh' ? 'Reading Site...' : 'Re-Read Website'}</button>
+          <button className="btn btn-sm btn-primary" onClick={() => setAdding(a => !a)}>{adding ? 'Cancel' : 'Add Note'}</button>
+        </div>
+      </div>
+
+      <div className="tiny" style={{ marginBottom: 10 }}>
+        {!data ? <span className="muted">Loading...</span> :
+          data.error ? <span className="bad">{data.error}</span> :
+          site ? (
+            <span className={site.error ? 'bad' : 'good'}>
+              Website: {site.pages} pages read {timeAgo(site.crawled_at)}{site.changed_at ? `, last changed ${timeAgo(site.changed_at)}` : ''}.{site.error ? ` Last try failed: ${site.error}` : ''}
+            </span>
+          ) : <span className="muted">The website has not been read yet. Click Re-Read Website.</span>}
+      </div>
+
+      {adding && (
+        <div className="card card-tight stack" style={{ gap: 10, marginBottom: 10 }}>
+          <Seg value={note.source} onChange={v => setNote(n => ({ ...n, source: v }))} choices={NOTE_SOURCES.map(x => ({ value: x.value, label: x.label }))} />
+          <div className="grid grid-2" style={{ gap: 10 }}>
+            <input className="input" placeholder="Title (optional)" value={note.title} onChange={e => setNote(n => ({ ...n, title: e.target.value }))} />
+            <input className="input" type="date" title="Stop using this after (optional)" value={note.ends_on} onChange={e => setNote(n => ({ ...n, ends_on: e.target.value }))} />
+          </div>
+          <textarea className="textarea" placeholder={note.source === 'gbp_post' ? 'Paste the Google Business Profile post' : 'What the writer should know (a new service, a price change, a seasonal offer...)'} value={note.body} onChange={e => setNote(n => ({ ...n, body: e.target.value }))} />
+          <div className="row-between">
+            <span className="tiny muted">Leave the date empty to keep it until you remove it.</span>
+            <button className="btn btn-primary btn-sm" onClick={add} disabled={busy === 'add' || note.body.trim().length < 5}>{busy === 'add' ? 'Adding...' : 'Add To Knowledge'}</button>
+          </div>
+        </div>
+      )}
+
+      {notes.length > 0 ? (
+        <div className="stack" style={{ gap: 6 }}>
+          {notes.map(n => (
+            <div key={n.id} className="row-between" style={{ gap: 10, alignItems: 'flex-start', padding: '8px 10px', border: '1px solid var(--line-2)', borderRadius: 10 }}>
+              <div style={{ minWidth: 0 }}>
+                <div className="row" style={{ gap: 6, marginBottom: 4 }}>
+                  <span className={`chip ${src(n.source).chip}`}>{src(n.source).label}</span>
+                  <span className="tiny muted">{n.starts_on || String(n.created_at).slice(0, 10)}{n.ends_on ? ` to ${n.ends_on}` : ''}</span>
+                </div>
+                <div className="small">{n.title ? <strong>{n.title}: </strong> : null}{n.body}</div>
+              </div>
+              <button className="btn btn-sm btn-ghost" onClick={() => post({ action: 'remove', id: n.id }, `rm-${n.id}`)} disabled={!!busy}>Remove</button>
+            </div>
+          ))}
+        </div>
+      ) : data && !data.error ? (
+        <div className="tiny muted">No Google posts or notes yet. The website alone is being used.</div>
+      ) : null}
     </div>
   );
 }

@@ -1,7 +1,8 @@
 import { NextResponse } from 'next/server';
 import supabase from '@/lib/supabase.js';
 import { publishPost } from '@/lib/publish.js';
-import { requestChanges, rejectDraft } from '@/lib/pipeline.js';
+import { requestChanges, rejectDraft, titleCase } from '@/lib/pipeline.js';
+import { latestRulebook, limitsFrom } from '@/lib/seo-research.js';
 
 export const maxDuration = 300;
 
@@ -77,8 +78,18 @@ export async function POST(request) {
   try {
     if (action === 'save' || action === 'approve') {
       const edits = {};
-      if (typeof body.title === 'string' && body.title.trim()) edits.title = body.title.trim().slice(0, 140);
-      if (typeof body.meta_description === 'string') edits.meta_description = body.meta_description.trim().slice(0, 300);
+      const limits = limitsFrom(await latestRulebook().catch(() => null));
+      const clean = (v) => String(v).replace(/\s*\u2014\s*/g, ': ').replace(/\s+/g, ' ').trim();
+      if (typeof body.title === 'string' && body.title.trim()) {
+        const t = titleCase(clean(body.title));
+        if (t.length > limits.title_max_chars) return NextResponse.json({ error: `The title is ${t.length} characters. Keep it to ${limits.title_max_chars} or less so Google shows all of it.` }, { status: 400 });
+        edits.title = t;
+      }
+      if (typeof body.meta_description === 'string') {
+        const d = clean(body.meta_description);
+        if (d.length > limits.meta_desc_max || d.length < limits.meta_desc_min) return NextResponse.json({ error: `The description is ${d.length} characters. Make it ${limits.meta_desc_min} to ${limits.meta_desc_max}.` }, { status: 400 });
+        edits.meta_description = d;
+      }
       if (Object.keys(edits).length) {
         edits.updated_at = new Date().toISOString();
         await supabase.from('blog_generated_posts').update(edits).eq('id', id);

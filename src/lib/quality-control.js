@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
 import supabase from './supabase.js';
 import { MODELS, thinking, responseText, parseJsonReply } from './models.js';
-import { getKnowledge } from './knowledge.js';
+import { requireKnowledge, isLocal } from './knowledge.js';
 import { authorFor } from './claude.js';
 import { rulebookBlock } from './seo-research.js';
 
@@ -31,7 +31,7 @@ export async function runQualityControl(postId, business, brandKit) {
   const startTime = Date.now();
   const companyName = business.name;
   const author = authorFor(brandKit, companyName);
-  const knowledgeText = await getKnowledge(business);
+  const knowledgeText = await requireKnowledge(business);
 
   // Static (CallBird) posts are full HTML pages. Review the article only.
   let html = post.html_content || '';
@@ -39,8 +39,19 @@ export async function runQualityControl(postId, business, brandKit) {
   if (article) html = article[0];
   html = html.replace(/<style[\s\S]*?<\/style>/gi, '').replace(/<script[\s\S]*?<\/script>/gi, '');
 
+  const local = isLocal(business);
+  let research = {};
+  try { research = JSON.parse(post.generation_prompt || '{}').research || {}; } catch { /* none */ }
+  const sources = (research.verified_statistics || []).map(x => `- ${x.stat} (${x.source}${x.source_url ? `, ${x.source_url}` : ''})`).join('\n') || '- none';
+  const localCheck = local ? `
+=== LOCAL FACTS THE RESEARCH CONFIRMED (with sources) ===
+${sources}
+Could not be confirmed: ${(research.unverified || []).join('; ') || 'nothing listed'}
+
+LOCAL FACT CHECK (this is a local service business): also list as a fact error every specific local claim that is not in the confirmed list above and has no source link in the post: temperatures or temperature differences, rainfall amounts, elevations, named soil types or soil series, fog timing, water district or city rules, rebate amounts, permit or disposal fees, and every price or price range not on ${companyName}'s website. Correction: "remove it or say it generally without the number". Also list any invented experience ("what I see", "our customers tell us", a specific customer or job) and any phone number, service or price for ${companyName} that does not match the website.
+` : '';
   const factSource = knowledgeText
-    ? `=== OFFICIAL PRODUCT KNOWLEDGE (the truth about ${companyName}) ===\n${knowledgeText}`
+    ? `=== ${local ? `${companyName}'S WEBSITE, GOOGLE POSTS AND OWNER NOTES (the truth about the business)` : `OFFICIAL PRODUCT KNOWLEDGE (the truth about ${companyName})`} ===\n${knowledgeText}${localCheck}`
     : `=== WHAT WE KNOW ABOUT ${companyName.toUpperCase()} ===\n${brandKit?.company_description || ''}\n\nPricing: ${brandKit?.pricing_info || 'not provided'}\n\nOffers:\n${(brandKit?.value_propositions || []).map(v => `- ${v}`).join('\n')}`;
 
   const seoRules = await rulebookBlock().catch(() => '');

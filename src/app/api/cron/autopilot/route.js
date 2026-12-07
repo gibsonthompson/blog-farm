@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { recommendNextPosts } from '@/lib/content-strategist.js';
 import { startDraft, runNextStep, STEP_SECONDS } from '@/lib/pipeline.js';
 import { publishPost } from '@/lib/publish.js';
+import { planLocalTopics } from '@/lib/local-topics.js';
 import supabase from '@/lib/supabase.js';
 
 export const maxDuration = 300;
@@ -109,6 +110,7 @@ export async function GET(request) {
       if (!room.ok) { steps.push({ step: 'no_new_draft', reason: room.reason }); break; }
 
       const topic = await nextTopic(biz);
+      if (topic?.planned !== undefined) { steps.push({ step: 'planned_topics', ...topic }); break; }
       if (!topic) { steps.push({ step: 'no_new_draft', reason: 'No topic available' }); break; }
 
       const res = await startDraft(biz.slug, { ...topic, origin: 'autopilot' });
@@ -155,11 +157,13 @@ async function hasRoom(biz) {
 // Gibson's own ideas first (the Ideas list), then the topic planner.
 async function nextTopic(biz) {
   const today = new Date().toISOString().split('T')[0];
-  const { data: queued } = await supabase.from('blog_content_queue')
+  const local = biz.kind === 'local_service';
+  let q = supabase.from('blog_content_queue')
     .select('*').eq('business_id', biz.id).eq('status', 'pending')
-    .or(`scheduled_date.is.null,scheduled_date.lte.${today}`)
-    .order('created_at', { ascending: true })
-    .limit(1).maybeSingle();
+    .or(`scheduled_date.is.null,scheduled_date.lte.${today}`);
+  // Local businesses: the planner ranks its topics, so the best one goes first.
+  if (local) q = q.order('priority', { ascending: false, nullsFirst: false });
+  const { data: queued } = await q.order('created_at', { ascending: true }).limit(1).maybeSingle();
   if (queued) {
     return {
       keyword: queued.target_keyword,
@@ -170,6 +174,13 @@ async function nextTopic(biz) {
     };
   }
   if (biz.allow_ai_topics === false) return null;
+  // Local businesses: plan a fresh batch of researched topics into the Ideas
+  // list. The next run writes the best one (planning and writing do not both
+  // fit in one run).
+  if (local) {
+    try { return await planLocalTopics(biz, 6); }
+    catch (err) { return { planned: 0, error: err.message }; }
+  }
   try {
     const strategy = await recommendNextPosts(biz.slug, 1);
     const rec = strategy?.recommendations?.[0];

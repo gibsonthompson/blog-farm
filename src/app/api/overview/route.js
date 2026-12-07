@@ -13,7 +13,7 @@ function parse(text) { try { return JSON.parse(text || ''); } catch { return {};
  */
 export async function GET() {
   const { data: businesses } = await supabase.from('blog_businesses')
-    .select('id, slug, name, domain, active, publish_mode, blog_file_prefix, knowledge_url, max_waiting_review, max_posts_per_month, allow_ai_topics')
+    .select('id, slug, name, domain, active, publish_mode, blog_file_prefix, knowledge_url, max_waiting_review, max_posts_per_month, allow_ai_topics, kind, market')
     .order('name');
   const bizById = new Map((businesses || []).map(b => [b.id, b]));
 

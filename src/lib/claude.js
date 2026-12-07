@@ -2,7 +2,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import supabase from './supabase.js';
 import { getWinningPatternsForPrompt } from './performance.js';
 import { MODELS, WEB_SEARCH_TOOL, thinking, responseText, parseJsonReply } from './models.js';
-import { getKnowledge, knowledgeBlock } from './knowledge.js';
+import { requireKnowledge, knowledgeBlock, getKnowledgeData, isLocal } from './knowledge.js';
 import { rulebookBlock, serpBlock } from './seo-research.js';
 import {
   CALLBIRD_BLOG_CSS,
@@ -85,6 +85,12 @@ export async function runResearch(targetKeyword, postType, biz = null, brandKit 
   const companyName = biz?.name || 'the company';
   const domain = biz?.domain || '';
   const audience = (brandKit?.target_audience || 'the business\'s customers').slice(0, 400);
+  const local = isLocal(biz);
+  const localTask = local ? `
+6. LOCAL FACTS. This is a local service business, so the post will make claims about specific cities and the region. Find a credible source (city or county .gov, the local water district, UC Agriculture and Natural Resources / UC IPM / UC Master Gardeners, NOAA or the National Weather Service, CalRecycle, the local waste or recycling authority) for every local fact the post is likely to need: climate and rainfall, soil, watering rules and rebates, burn or fire-clearance rules, yard waste and bulky item rules, disposal and dump fees, permit rules. Each one goes in verified_statistics with its exact URL.
+7. PRICES. Market prices for this kind of work only from a page you actually opened that states them (cost guides from Angi, HomeAdvisor, Thumbtack, HomeGuide, Fixr, or local providers' published prices), with the URL and the area it covers. Never estimate one.
+8. List anything you looked for and could not confirm under "unverified" so the writer leaves it out.
+` : '';
 
   const response = await anthropic.messages.create({
     model: MODELS.RESEARCH,
@@ -104,8 +110,8 @@ Search the web and work out:
 3. The concrete questions a reader still has after reading them.
 4. Real, current facts and numbers from credible sources (government, industry bodies, major publications, official docs). Only include a number if you actually saw it in a result, with its source and exact URL.
 5. 2 to 5 credible pages worth linking to (not direct competitors' sales pages).
-
-Do not research ${companyName}'s own product details; the writer has the official product knowledge.
+${localTask}
+Do not research ${companyName}'s own ${local ? 'services, prices or reviews; the writer has its website' : 'product details; the writer has the official product knowledge'}.
 
 Return only JSON:
 {
@@ -116,7 +122,8 @@ Return only JSON:
   "reader_questions": ["real questions people ask about this"],
   "verified_statistics": [{"stat": "", "source": "", "source_url": "", "context": ""}],
   "external_urls": [{"url": "", "title": "", "why_useful": ""}],
-  "suggested_outline": ["section ideas in a sensible order"]
+  "suggested_outline": ["section ideas in a sensible order"]${local ? `,
+  "unverified": ["claims you could not confirm, so the writer must not make them"]` : ''}
 }
 An empty array is better than an invented entry.`,
     }],
@@ -125,13 +132,14 @@ An empty array is better than an invented entry.`,
   const parsed = parseJsonReply(responseText(response));
   if (parsed && (parsed.unique_angle || parsed.content_gaps || parsed.verified_statistics)) {
     parsed.questions_people_ask = parsed.questions_people_ask || parsed.reader_questions || [];
+    parsed.unverified = Array.isArray(parsed.unverified) ? parsed.unverified : [];
     return parsed;
   }
   console.warn('[blog-farm] research JSON did not parse, continuing without it');
   return {
     search_intent: '', top_results_summary: 'Research did not return usable results.',
     content_gaps: [], unique_angle: '', reader_questions: [], questions_people_ask: [],
-    verified_statistics: [], external_urls: [], suggested_outline: [],
+    verified_statistics: [], external_urls: [], suggested_outline: [], unverified: [],
   };
 }
 
@@ -200,12 +208,28 @@ Write for one reader with one question. Answer it plainly near the top (the firs
 - Use the current year (${new Date().getFullYear()}) only where a date genuinely matters (prices, rules, "best of" lists). Do not put the year in every title.
 </how_to_write>`;
 
-const OUTPUT_FORMAT = (targetKeyword, postType) => `<output_format>
+// Extra rules for local service businesses (lawn care, hauling, ...). Written
+// after the Dec 2026 audit of JB Lawn and Green Line: every JB title used the
+// same "[Keyword] East Bay 2026: The X Problem" shape, 69 of 73 posts leaned on
+// "clay soil", hundreds of prices and local "facts" (temperatures, elevations,
+// soil series) were invented, and JB's Berkeley post contradicted Green Line's.
+const LOCAL_RULES = (companyName) => `<local_business_rules>
+- Everything about ${companyName} (services, what is included, prices, phone, service area, reviews) comes from <business_knowledge>. If it is not there, leave it out.
+- No price or price range for ${companyName} unless it is on the website. Market prices only from <research>, with the link and the area it covers. If neither has a number, explain what moves the price and invite the reader to send photos or call for a quote.
+- Local facts (temperatures, rainfall, elevations, soil types and series, fog patterns, water district rules, rebates and their amounts, city rules, dump and disposal fees) only when <research> lists them with a source. Otherwise speak in general terms without numbers ("inland cities run hotter in summer") or leave it out. Never present a guess as a measurement.
+- Do not lean on the same angle as other posts on this site (for example clay soil, fog or microclimates) unless the topic is genuinely about it. Pick the angle this reader's question needs.
+- No invented experience: no "what I see in the field", "in our experience", "most of our customers", "a homeowner in Hayward called us". Describe what the service includes and how it works instead.
+- Write for a homeowner who wants a straight answer. 900 to 1,600 words. Shorter is fine when the question is simple.
+- Title: plain words for what the reader gets. No year. No "Keyword: The X Problem / Math / Trap / Window / Tax / Framework" pattern, and do not reuse the shape of the titles already on this site (see the link list).
+- City posts must be about that city: real neighborhoods, the local water district and city rules from research. Never a copy of another city post with the name swapped.
+</local_business_rules>`;
+
+const OUTPUT_FORMAT = (targetKeyword, postType, local = false) => `<output_format>
 Return exactly two blocks.
 
 <metadata>
 {
-  "title": "under 60 characters, says plainly what the reader gets, includes the topic naturally, no clickbait, no 'Ultimate Guide', avoid the '[Keyword]: [Year] Guide' pattern",
+  "title": "under 60 characters, says plainly what the reader gets, includes the topic naturally, no clickbait, no 'Ultimate Guide', no year unless the post is about that year, avoid the '[Keyword]: [Year] Guide' pattern",
   "slug": "short-url-slug",
   "meta_description": "under 155 characters, the specific answer or benefit",
   "primary_keyword": "${targetKeyword}",
@@ -230,7 +254,7 @@ Available building blocks (use when they help, not by default):
 - <div class="key-takeaways"><strong>Key takeaways:</strong><ul><li>...</li></ul></div>  optional closing summary for longer posts.
 
 Internal links: <a href="LINK_PREFIX{slug}LINK_SUFFIX">descriptive text</a>. External: <a href="URL" target="_blank">descriptive text</a>.
-Aim for roughly 1,200 to 2,200 words. Long enough to fully answer, no padding to hit a number.
+${local ? 'Aim for roughly 900 to 1,600 words.' : 'Aim for roughly 1,200 to 2,200 words.'} Long enough to fully answer, no padding to hit a number.
 </content>
 </output_format>`;
 
@@ -247,7 +271,9 @@ export async function writeContent(opts) {
   const companyName = biz?.name || 'the company';
   const author = authorFor(brandKit, companyName);
   const links = linkFormat(biz);
-  const knowledgeText = await getKnowledge(biz);
+  const knowledgeText = await requireKnowledge(biz);
+  const local = isLocal(biz);
+  const knowledgeLinks = local ? ((await getKnowledgeData(biz).catch(() => null))?.links || []) : [];
   const feedback = await loadReviewFeedback(biz.id).catch(() => '');
 
   let performance = '';
@@ -257,12 +283,18 @@ export async function writeContent(opts) {
   } catch { /* no GSC data yet */ }
 
   const existingList = existingPosts.map(p => `- "${p.title}" -> ${links.prefix}${p.slug}${links.suffix}`).join('\n');
-  const serviceLinks = JSON.stringify(brandKit?.internal_link_targets || [], null, 2);
+  // Local businesses: the pages that exist on the website right now (from the
+  // crawl), never the brand kit's list, which drifts.
+  const serviceLinks = knowledgeLinks.length
+    ? knowledgeLinks.map(l => `- ${l.url}${l.title ? ` (${l.title})` : ''}`).join('\n')
+    : JSON.stringify(brandKit?.internal_link_targets || [], null, 2);
   // Weekly research: current search guidance, and what ranks now for this topic.
   const seoRules = await rulebookBlock().catch(() => '');
   const rankingNow = await serpBlock(biz.id, targetKeyword).catch(() => '');
 
-  const role = author.isOrg
+  const role = local
+    ? `You write ${companyName}'s blog${author.isOrg ? '' : ` under ${author.name}'s byline`}. You explain the kind of work ${companyName} does to homeowners clearly and accurately. Write as the business ("we") only where it describes what ${companyName} actually offers, and never invent jobs, customers or things you have seen.`
+    : author.isOrg
     ? `You write for ${author.name}. You know this subject from doing the work, and you write to help the reader, not to fill a keyword slot.`
     : `You are ${author.name}${author.title ? `, ${author.title} of ${companyName}` : ''}. You know this subject from building and running the business, and you write to help the reader, not to fill a keyword slot.`;
 
@@ -270,7 +302,7 @@ export async function writeContent(opts) {
 
 <reader>${brandKit?.target_audience || ''}</reader>
 
-${knowledgeBlock(knowledgeText, companyName)}
+${knowledgeBlock(knowledgeText, companyName, biz)}
 
 <company>
 ${companyContext(brandKit, biz, knowledgeText)}
@@ -301,7 +333,7 @@ Best angle: ${research.unique_angle || 'Answer the question better and more spec
 Reader questions: ${(research.reader_questions || research.questions_people_ask || []).join('; ') || 'None found.'}
 Outline ideas: ${(research.suggested_outline || research.suggested_sections || []).join('; ') || 'Your call.'}
 
-Statistics you may cite (only these):
+${local && (research.unverified || []).length ? `Could not be confirmed (do not claim these): ${research.unverified.join('; ')}\n\n` : ''}Statistics and local facts you may cite (only these):
 ${(research.verified_statistics || []).map(s => `- ${s.stat} (${s.source}${s.source_url ? `, ${s.source_url}` : ''})${s.context ? `: ${s.context}` : ''}`).join('\n') || '- None. Do not cite outside statistics.'}
 
 External pages you may link (only these):
@@ -312,7 +344,7 @@ ${(research.external_urls || []).map(u => `- ${u.url} (${u.title})`).join('\n') 
 Internal blog posts you may link to (2 to 4 where genuinely relevant, only these slugs):
 ${existingList || '(none yet)'}
 
-Service pages:
+${local ? 'Website pages (the only service, city and contact pages that exist; link with the path, for example /services/mowing)' : 'Service pages'}:
 ${serviceLinks}
 </links>
 
@@ -328,7 +360,9 @@ Before writing, decide the single most useful thing this post tells the reader t
 
 ${WRITING_RULES}
 
-${OUTPUT_FORMAT(targetKeyword, postType).replace('LINK_PREFIX', links.prefix).replace('LINK_SUFFIX', links.suffix)}`;
+${local ? LOCAL_RULES(companyName) : ''}
+
+${OUTPUT_FORMAT(targetKeyword, postType, local).replace('LINK_PREFIX', links.prefix).replace('LINK_SUFFIX', links.suffix)}`;
 
   const response = await anthropic.messages.create({
     model: MODELS.WRITER,
@@ -352,7 +386,7 @@ export async function reviseContent(opts) {
   const { biz, brandKit, existingPosts = [], source, instructions = '', factErrors = [], problems = [] } = opts;
   const companyName = biz?.name || 'the company';
   const links = linkFormat(biz);
-  const knowledgeText = await getKnowledge(biz);
+  const knowledgeText = await requireKnowledge(biz);
   const existingList = existingPosts.map(p => `- ${links.prefix}${p.slug}${links.suffix}`).join('\n');
 
   const fixes = [
@@ -362,7 +396,7 @@ export async function reviseContent(opts) {
 
   const prompt = `You are editing a blog post for ${companyName} before it is published.
 
-${knowledgeBlock(knowledgeText, companyName)}
+${knowledgeBlock(knowledgeText, companyName, biz)}
 
 <changes_to_make>
 ${instructions ? `From the owner (these come first):\n${instructions}\n` : ''}${fixes ? `From the editor:\n${fixes}` : ''}
@@ -374,7 +408,9 @@ ${instructions ? `From the owner (these come first):\n${instructions}\n` : ''}${
 - Only keep internal links whose slug is in this list:
 ${existingList || '(none)'}
 - Keep external links only if they were already in the post. Never add invented URLs.
-- Never use the em dash character.
+- Never use the em dash character.${isLocal(biz) ? `
+- Any price, phone number, service or claim about ${companyName} must match <business_knowledge>. Remove local facts (temperatures, elevations, soil series, rebate amounts, city rules) that have no source link in the post.
+- No year in the title, and no "Keyword: The X Problem" title pattern.` : ''}
 - Keep the same output format: a <metadata> JSON block and a <content> HTML block. Update the metadata if the changes affect the title, description or keyword.
 </rules>
 

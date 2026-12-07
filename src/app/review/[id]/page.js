@@ -200,11 +200,11 @@ export default function ReviewPage({ params }) {
             <div className="card stack">
               <h3>Title And Description</h3>
               <div className="field">
-                <label className="label" htmlFor="t">Title ({title.length}/60)</label>
+                <label className="label" htmlFor="t">Title <span style={{ color: title.trim().length > 60 ? '#b42318' : undefined }}>({title.trim().length}/60)</span></label>
                 <input id="t" className="input" value={title} onChange={e => setTitle(e.target.value)} />
               </div>
               <div className="field">
-                <label className="label" htmlFor="d">Search Description ({desc.length}/155)</label>
+                <label className="label" htmlFor="d">Search Description <span style={{ color: desc.trim().length > 155 || desc.trim().length < 70 ? '#b42318' : undefined }}>({desc.trim().length}/155)</span></label>
                 <textarea id="d" className="textarea" style={{ minHeight: 70 }} value={desc} onChange={e => setDesc(e.target.value)} />
               </div>
               {editsDirty && <button className="btn btn-sm" onClick={saveEdits} disabled={busy === 'save'}>Save Changes</button>}

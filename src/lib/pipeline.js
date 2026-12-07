@@ -10,6 +10,8 @@ import { validateNextjsPost } from './post-validation-nextjs.js';
 import { validateKeywordUniqueness, validatePostUniqueness } from './dedup-validator.js';
 import { extractContentAttributes } from './performance.js';
 import { notifyReviewReady } from './notify.js';
+import { syncSite, ownedPhraseConflict, addressConflict, liveSlugs } from './site-sync.js';
+import { getKnowledge } from './knowledge.js';
 
 /*
  * ONE PIPELINE FOR EVERY DRAFT (autopilot and the Write A Post button).
@@ -78,6 +80,23 @@ export async function startDraft(businessSlug, opts) {
     // Free the slug held by old rejected/archived drafts (their notes stay in the logs).
     await supabase.from('blog_generated_posts').update({ slug: `${baseSlug}-old-${Date.now().toString(36)}` }).in('id', dead);
   }
+
+  // Bring the list of live posts in line with the site first, so the checks
+  // below (and the writer's link list) see every hand-built post and none that
+  // were removed or redirected.
+  let registry = null;
+  try { registry = (await syncSite(biz)).registry; } catch (err) { console.warn(`[site-sync] ${biz.slug}: ${err.message}`); }
+
+  // Never on: a phrase a marketing page or a hand-built post owns, or an
+  // address that already shows a page or redirects away. Not overridable,
+  // because a post there would compete with that page or never be seen.
+  const owned = ownedPhraseConflict(registry, targetKeyword);
+  if (owned) return { blocked: true, reason: owned, conflicts: [] };
+  const taken2 = await addressConflict(biz, baseSlug, { registry });
+  if (taken2) return { blocked: true, reason: taken2, conflicts: [] };
+
+  const sibling = await siblingConflict(biz, targetKeyword);
+  if (sibling) return { blocked: true, reason: sibling, conflicts: [] };
 
   if (!force) {
     const dup = await validateKeywordUniqueness(biz.id, targetKeyword, postType, { failClosed: origin === 'autopilot' });
@@ -281,15 +300,45 @@ async function stepFix(post, biz) {
 //  PREPARE FOR THE SITE
 // ─────────────────────────────────────────────────────────
 
-function extractMetadata(output, post) {
-  const m = String(output || '').match(/<metadata>\s*([\s\S]*?)\s*<\/metadata>/i);
-  if (m) {
-    try { return JSON.parse(m[1].replace(/```json\n?|```/g, '').trim()); } catch { /* fall through */ }
-  }
-  return { title: post.title, slug: post.slug, meta_description: post.meta_description || '', primary_keyword: post.primary_keyword };
+// Title Case for headlines: capitalize the first letter of every word, leave
+// words that already have capitals (AI, HVAC, iPhone) alone, keep "vs" lowercase.
+const ACRONYMS = new Set(['ai','seo','sms','crm','roi','hvac','faq','faqs','api','smma','tcpa','gdpr','ivr','a2p','10dlc','soc','saas','ghl','usa','us','llc','kpi','b2b','b2c','diy']);
+const SMALL = new Set(['vs', 'vs.']);
+function capWord(w) {
+  if (!w) return w;
+  if (/[A-Z]/.test(w)) return w; // already has capitals (iPhone, HVAC, GoHighLevel): leave it
+  const core = w.replace(/^[^a-z0-9]+|[^a-z0-9]+$/g, '');
+  if (SMALL.has(core) || SMALL.has(w)) return w;
+  if (ACRONYMS.has(core)) return w.replace(core, core.toUpperCase());
+  return w.replace(/^([^a-z]*)([a-z])/, (_, pre, c) => pre + c.toUpperCase());
+}
+export function titleCase(str) {
+  return String(str || '').split(/(\s+)/).map(w => (!w.trim() ? w : w.split('-').map(capWord).join('-'))).join('');
 }
 
-function extractBody(output) {
+// No em dashes anywhere a reader sees (title, description, excerpt).
+function cleanLine(str) {
+  return String(str || '').replace(/\s*\u2014\s*/g, ': ').replace(/:\s*:/g, ':').replace(/\s+/g, ' ').trim();
+}
+
+export function extractMetadata(output, post) {
+  const m = String(output || '').match(/<metadata>\s*([\s\S]*?)\s*<\/metadata>/i);
+  let meta = null;
+  if (m) {
+    const raw = m[1].replace(/```json\n?|```/g, '').trim();
+    try { meta = JSON.parse(raw); } catch {
+      // Common model slips: smart quotes and trailing commas.
+      try { meta = JSON.parse(raw.replace(/[\u201C\u201D]/g, '"').replace(/,\s*([}\]])/g, '$1')); } catch { meta = null; }
+    }
+  }
+  if (!meta) meta = { title: post.title, slug: post.slug, meta_description: post.meta_description || '', primary_keyword: post.primary_keyword, _unparsed: true };
+  meta.title = titleCase(cleanLine(meta.title));
+  meta.meta_description = cleanLine(meta.meta_description);
+  if (meta.excerpt) meta.excerpt = cleanLine(meta.excerpt);
+  return meta;
+}
+
+export function extractBody(output) {
   const m = String(output || '').match(/<content>\s*([\s\S]*?)\s*<\/content>/i);
   let html = m ? m[1].trim() : String(output || '').replace(/<metadata>[\s\S]*?<\/metadata>/i, '').trim();
   html = html.replace(/<!DOCTYPE[^>]*>/gi, '').replace(/<\/?html[^>]*>/gi, '')
@@ -300,11 +349,12 @@ function extractBody(output) {
   return html;
 }
 
-function seoHardChecks(html, metadata, limits) {
+export function seoHardChecks(html, metadata, limits) {
   const out = [];
   const title = String(metadata.title || '').trim();
   const desc = String(metadata.meta_description || '').trim();
   if (!title) out.push('No title in the metadata');
+  if (/\u2014/.test(String(html || ''))) out.push('The post still contains em dashes; replace them with commas, periods or parentheses');
   else if (title.length > limits.title_max_chars) out.push(`Title is ${title.length} characters; shorten it to ${limits.title_max_chars} or less without losing the topic`);
   if (!desc) out.push('No meta description in the metadata');
   else if (desc.length > limits.meta_desc_max || desc.length < limits.meta_desc_min) out.push(`Meta description is ${desc.length} characters; make it ${limits.meta_desc_min} to ${limits.meta_desc_max}`);
@@ -313,6 +363,54 @@ function seoHardChecks(html, metadata, limits) {
   const faqQs = faqAt >= 0 ? (body.slice(faqAt).match(/<h3[^>]*>[\s\S]*?\?\s*<\/h3>/gi) || []).length : 0;
   if (limits.faq_min_questions > 0 && faqQs < limits.faq_min_questions) out.push(`FAQ section needs at least ${limits.faq_min_questions} real questions (found ${faqQs}); add <div class="faq-section" id="faq"> with h3 questions near the end`);
   return out;
+}
+
+// What the local-business checks need: the website text (prices, phone), the
+// other businesses in the same market (never mention them or use their
+// number), and this site's other titles (no repeated title template).
+async function localContext(biz, excludeId = null) {
+  if (biz.kind !== 'local_service') return {};
+  const knowledgeText = await getKnowledge(biz).catch(() => null);
+  const siblings = biz.market
+    ? ((await supabase.from('blog_businesses').select('id, name, domain, phone').eq('market', biz.market).neq('id', biz.id)).data || [])
+    : [];
+  let q = supabase.from('blog_generated_posts').select('title').eq('business_id', biz.id).in('status', ['published', 'awaiting_review', 'revision_needed', 'approved']);
+  if (excludeId) q = q.neq('id', excludeId);
+  const { data: titles } = await q;
+  return { knowledgeText, phone: biz.phone, siblings, existingTitles: (titles || []).map(t => t.title) };
+}
+
+// Two businesses in the same market (JB Lawn and Green Line both serve the
+// East Bay) each get their own topics. A topic the other one already covers,
+// or is writing now, is blocked so they never publish the same post.
+const TOPIC_STOP = new Set(['the','a','an','and','or','of','in','for','to','how','what','why','when','is','are','do','does','your','my','you','near','me','ca','california','east','bay','area','best','guide','service','services','company','companies','local']);
+function topicTokens(str) {
+  return new Set(String(str || '').toLowerCase().replace(/[^a-z0-9 ]/g, ' ').split(/\s+/).filter(w => w.length > 1 && !TOPIC_STOP.has(w)).map(w => w.replace(/(ing|s)$/, '')));
+}
+export function topicOverlap(a, b) {
+  const A = topicTokens(a), B = topicTokens(b);
+  if (!A.size || !B.size) return 0;
+  let n = 0;
+  for (const t of A) if (B.has(t)) n++;
+  return n / Math.min(A.size, B.size);
+}
+export async function siblingConflict(biz, keyword) {
+  if (biz.kind !== 'local_service' || !biz.market) return null;
+  const { data: sibs } = await supabase.from('blog_businesses').select('id, name').eq('market', biz.market).neq('id', biz.id);
+  if (!sibs?.length) return null;
+  const { data: posts } = await supabase.from('blog_generated_posts').select('business_id, title, primary_keyword, status')
+    .in('business_id', sibs.map(x => x.id)).in('status', ['published', 'pending', 'awaiting_review', 'revision_needed', 'approved']);
+  const { data: queued } = await supabase.from('blog_content_queue').select('business_id, target_keyword, status')
+    .in('business_id', sibs.map(x => x.id)).in('status', ['pending', 'queued', 'generating', 'in_review']);
+  const all = [...(posts || []).map(p => ({ id: p.business_id, text: p.primary_keyword || p.title, label: p.title })),
+               ...(queued || []).map(q => ({ id: q.business_id, text: q.target_keyword, label: q.target_keyword }))];
+  for (const p of all) {
+    if (topicOverlap(keyword, p.text) >= 0.75) {
+      const who = sibs.find(x => x.id === p.id)?.name || 'Another business';
+      return `${who} already covers this topic ("${p.label}"). Each business gets its own topics, so pick a different one.`;
+    }
+  }
+  return null;
 }
 
 async function prepareForSite(source, post, biz) {
@@ -327,7 +425,18 @@ async function prepareForSite(source, post, biz) {
 
   if ((biz.publish_mode || 'static') === 'nextjs') {
     html = extractBody(source).replace(/href="blog-([^"]+)\.html"/gi, 'href="/blog/$1"');
-    const check = validateNextjsPost(html, metadata, biz);
+    // Internal links only to posts that are live right now. A link to a post
+    // that was removed or redirected becomes plain text.
+    const live = await liveSlugs(biz);
+    const dead = [];
+    html = html.replace(/<a\s+([^>]*?)href="(?:https?:\/\/(?:www\.)?[^"/]*)?\/blog\/([a-z0-9-]+)\/?"([^>]*)>([\s\S]*?)<\/a>/gi, (all, pre, slug, post_, text) => {
+      if (slug === post.slug || live.has(slug)) return all;
+      dead.push(slug);
+      return text;
+    });
+    if (dead.length) warnings.push(`Removed links to posts that are not live: ${[...new Set(dead)].join(', ')}`);
+    if (metadata._unparsed) errors.push('The metadata block (title, description) could not be read; rewrite it as valid JSON');
+    const check = validateNextjsPost(html, metadata, biz, await localContext(biz, post.id).catch(() => ({})));
     errors.push(...check.errors);
     warnings.push(...check.warnings);
   } else {

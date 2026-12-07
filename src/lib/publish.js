@@ -6,6 +6,7 @@ import { checkPublishCadence } from './cadence.js';
 import { buildBacklinkUpdates } from './reverse-links.js';
 import { applyNextjsReverseLinks } from './reverse-links-nextjs.js';
 import { generateRssFeed } from './rss.js';
+import { addressConflict, loadRegistry } from './site-sync.js';
 
 function buildBlogCard(post, domain, prefix) {
   const dateStr = new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' });
@@ -138,6 +139,15 @@ export async function publishPost(postId, opts = {}) {
   // ─── NEXTJS MODE (VoiceAI Connect) ────────────────────────────────────────
   } else if (publishMode === 'nextjs') {
     const blogUrl = `https://${biz.domain}/blog/${post.slug}`;
+
+    // Last check before going live: the address must not already show another
+    // page (a hand-built post wins the route, so this one would never be seen)
+    // or redirect away.
+    const conflict = await addressConflict(biz, post.slug, { registry: await loadRegistry(biz), ownSlugPublished: !!post.publish_date });
+    if (conflict) {
+      await logStep(postId, 'publish', 'error', { error: conflict }, Date.now() - startTime);
+      throw new Error(`${conflict} Change the address (slug) before publishing.`);
+    }
 
     try {
       // DB updates only — no GitHub commits
