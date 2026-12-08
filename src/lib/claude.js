@@ -551,7 +551,7 @@ export async function loadBusinessContext(businessSlug) {
     .from('blog_generated_posts')
     .select('title, slug, primary_keyword, category, status')
     .eq('business_id', biz.id)
-    .in('status', ['pending', 'awaiting_review', 'approved', 'revision_needed', 'published']);
+    .in('status', ['pending', 'awaiting_review', 'approved', 'revision_needed', 'published', 'submitted', 'scheduled']);
 
   const liveSlugs = new Set((livePosts || []).map(p => p.slug));
   const publishedGenerated = (generatedPosts || []).filter(p => p.status === 'published' && !liveSlugs.has(p.slug));
@@ -747,7 +747,16 @@ export async function buildWritingBrief(businessSlug) {
   const rankingNow = topIdea ? await serpBlock(biz.id, topIdea.target_keyword).catch(() => '') : '';
 
   const existingList = linkablePosts.map(p => `- "${p.title}" -> ${links.prefix}${p.slug}${links.suffix}`).join('\n');
-  const coveredList = existingPosts.map(p => `- ${p.primary_keyword || p.title}`).join('\n');
+  const coveredList = existingPosts.map(p => `- ${p.title}${p.primary_keyword && p.primary_keyword !== p.title ? ` (${p.primary_keyword})` : ''}${p.status && p.status !== 'published' ? ` [${p.status === 'scheduled' || p.status === 'submitted' ? 'scheduled' : 'in progress'}]` : ''}`).join('\n');
+  const tz = biz.timezone || 'America/New_York';
+  const { data: upcoming } = await supabase.from('blog_generated_posts')
+    .select('title, scheduled_for').eq('business_id', biz.id).in('status', ['submitted', 'scheduled'])
+    .order('scheduled_for', { ascending: true });
+  const fmt = (t) => new Date(t).toLocaleString('en-US', { timeZone: tz, weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+  const DAYS = ['Sundays', 'Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays'];
+  const scheduleLine = (biz.publish_days || []).length
+    ? `${companyName} publishes on ${(biz.publish_days || []).map(d => DAYS[d]).join(' and ')} at ${((biz.publish_hour + 11) % 12) + 1} ${biz.publish_hour < 12 ? 'AM' : 'PM'} (${tz}). Each submitted post takes the next open day automatically.`
+    : `${companyName} has no publishing days set yet, so a submitted post will be refused until Gibson sets them in the farm.`;
   const serviceLinks = knowledgeLinks.length
     ? knowledgeLinks.map(l => `- ${l.url}${l.title ? ` (${l.title})` : ''}`).join('\n')
     : JSON.stringify(brandKit?.internal_link_targets || [], null, 2);
@@ -796,9 +805,14 @@ ${topicBlock}
 </topic>
 
 <already_covered>
-Topics this site already has a post on (do not write another one on these):
+Topics this site already has a post on, live or scheduled (do not write another one on these):
 ${coveredList || '(none yet)'}
 </already_covered>
+
+<schedule>
+${scheduleLine}
+Already scheduled: ${(upcoming || []).length ? (upcoming || []).map(u => `"${u.title}" (${fmt(u.scheduled_for)})`).join('; ') : 'nothing yet'}.
+</schedule>
 
 <research_first>
 Before writing, research with web search:
@@ -832,6 +846,24 @@ ${local ? LOCAL_RULES(companyName) : ''}
 ${OUTPUT_FORMAT(keywordForFormat, typeForFormat, local).replace('LINK_PREFIX', links.prefix).replace('LINK_SUFFIX', links.suffix)}
 
 <finish>
-Check your draft against every rule above before returning it: no em dashes, no invented experience, every number has a source link, prices for ${companyName} only from the business knowledge, the FAQ section is there. Then return only the two blocks (in one code block if you can, so it copies cleanly).
+Check your draft against every rule above before handing it over: no em dashes, no invented experience, every number has a source link, prices for ${companyName} only from the business knowledge, the FAQ section is there.
+
+Then hand it to the farm:
+- If you have the Supabase tool, run this on project oschjeuhejqibymdaqxw, with the two blocks in place of POST (keep the $post$ markers exactly):
+  select blog_submit_post('${biz.slug}', $post$POST$post$);
+  To go out on a specific day instead of the next open one, add the date: select blog_submit_post('${biz.slug}', $post$POST$post$, '2027-01-12');
+  It returns the date and time the post goes live. Tell Gibson the title and that date in one line. If it returns an error, fix what it says and submit again.
+- Without the Supabase tool, return the two blocks in one code block so Gibson can paste them into Write A Post in the farm.
+
+Writing several posts in one go: take the ideas in <topic> in order, one post each, and submit each one before starting the next. Each takes the next open day.
 </finish>`.replace(/\n{3,}/g, '\n\n');
+}
+
+// The brief is kept in blog_writing_briefs so a claude.ai chat can read it with
+// the Supabase tool (view blog_brief_parts splits it into readable parts).
+export async function saveWritingBrief(businessSlug) {
+  const brief = await buildWritingBrief(businessSlug);
+  const { data: biz } = await supabase.from('blog_businesses').select('id').eq('slug', businessSlug).single();
+  await supabase.from('blog_writing_briefs').upsert({ business_id: biz.id, brief, updated_at: new Date().toISOString() }, { onConflict: 'business_id' });
+  return brief;
 }

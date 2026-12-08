@@ -7,7 +7,7 @@ import { TIMEZONES, nextRun, hourLabel } from '@/lib/schedule.js';
 
 const TABS = [
   { key: 'review', label: 'Review' },
-  { key: 'writing', label: 'Writing' },
+  { key: 'scheduled', label: 'Scheduled' },
   { key: 'published', label: 'Published' },
   { key: 'ideas', label: 'Ideas' },
   { key: 'health', label: 'SEO Health' },
@@ -37,6 +37,7 @@ export default function Dashboard() {
   const filter = (rows) => biz === 'all' ? rows : rows.filter(r => r.business?.slug === biz);
   const review = filter(data?.review || []);
   const writing = filter(data?.inProgress || []);
+  const scheduled = filter(data?.scheduled || []);
   const published = filter(data?.published || []);
   const clicks = published.reduce((s, p) => s + (p.clicks || 0), 0);
 
@@ -79,14 +80,14 @@ export default function Dashboard() {
 
       <div className="grid grid-4">
         <Stat label="Waiting For You" value={data ? review.length : '...'} note={review.length ? 'Open one to approve or send back' : 'All caught up'} />
-        <Stat label="Being Written" value={data ? writing.length : '...'} note="Research, writing and checks" />
+        <Stat label="Scheduled" value={data ? scheduled.length : '...'} note={scheduled[0] ? `Next: ${fmtSlot(scheduled[0].scheduled_for, scheduled[0].business?.timezone)}` : 'Nothing waiting for its day'} />
         <Stat label="Published, Last 120 Days" value={data ? published.length : '...'} note={`${data ? filter(data.published || []).filter(p => p.publish_date >= new Date(Date.now() - 30 * 864e5).toISOString().slice(0, 10)).length : 0} in the last 30 days`} />
         <Stat label="Clicks, Last 28 Days" value={data ? clicks.toLocaleString() : '...'} note={data?.snapshotDate ? `On those posts, as of ${data.snapshotDate}` : 'No Search Console data yet'} />
       </div>
 
       <div className="tabs" role="tablist">
         {TABS.map(t => {
-          const n = t.key === 'review' ? review.length : t.key === 'writing' ? writing.length : null;
+          const n = t.key === 'review' ? review.length : t.key === 'scheduled' ? scheduled.length : null;
           return (
             <button key={t.key} role="tab" aria-selected={tab === t.key} className={`tab ${tab === t.key ? 'active' : ''}`} onClick={() => setTab(t.key)}>
               {t.label}{n !== null && <span className={`count ${n ? '' : 'zero'}`}>{n}</span>}
@@ -97,6 +98,7 @@ export default function Dashboard() {
 
       {!data && !error && <div className="card empty"><span className="spin" /></div>}
       {data && tab === 'review' && <ReviewTab rows={review} />}
+      {data && tab === 'scheduled' && <ScheduledTab rows={scheduled} businesses={businesses} />}
       {data && tab === 'writing' && <WritingTab rows={writing} reload={load} setToast={setToast} />}
       {data && tab === 'published' && <PublishedTab rows={published} />}
       {data && tab === 'ideas' && (
@@ -229,6 +231,41 @@ function WritingTab({ rows, reload, setToast }) {
 }
 
 // ── Published ────────────────────────────────────────────
+
+function ScheduledTab({ rows, businesses }) {
+  if (!rows.length) {
+    return (
+      <div className="card empty">
+        <h3>Nothing Scheduled</h3>
+        <p>Posts written in a Claude chat and handed to the farm wait here for their publishing day, then go live on their own.</p>
+      </div>
+    );
+  }
+  return (
+    <div className="grid grid-2">
+      {rows.map(r => {
+        const c = bizColor(businesses, r.business?.slug);
+        return (
+          <a key={r.id} href={`/review/${r.id}`} className="card stack" style={{ textDecoration: 'none', gap: 10, borderLeft: `5px solid ${c}` }}>
+            <div className="row" style={{ flexWrap: 'wrap' }}>
+              <span className="chip" style={{ background: c, borderColor: c, color: '#fff' }}>{fmtSlot(r.scheduled_for, r.business?.timezone)}</span>
+              {r.business && <span className="chip">{r.business.name}</span>}
+              {r.status === 'submitted'
+                ? <span className="chip chip-blue"><span className="dot" />Checking</span>
+                : <span className="chip chip-em"><span className="dot" />Checks Passed</span>}
+            </div>
+            <h3 style={{ fontSize: 17 }}>{r.title}</h3>
+            <div className="row tiny muted">
+              <span>{r.word_count ? `${r.word_count.toLocaleString()} words` : 'Checked within the hour'}</span>
+              <span className="spacer" />
+              <span className="btn btn-sm">Open</span>
+            </div>
+          </a>
+        );
+      })}
+    </div>
+  );
+}
 
 function PublishedTab({ rows }) {
   if (!rows.length) {
@@ -412,7 +449,6 @@ function BusinessOverview({ businesses, setBiz, setToast }) {
       <div className={`grid ${cols}`}>
         {businesses.map((b) => {
           const c = bizColor(businesses, b.slug);
-          const next = b.active !== false ? nextRun(b) : null;
           return (
             <button key={b.slug} className="card biz-tile" style={{ borderTop: `4px solid ${c}` }} onClick={() => setBiz(b.slug)}>
               <div className="row-between" style={{ alignItems: 'flex-start' }}>
@@ -420,17 +456,17 @@ function BusinessOverview({ businesses, setBiz, setToast }) {
                   <h3 style={{ fontSize: 16 }}>{b.name}</h3>
                   <div className="tiny muted">{b.domain}</div>
                 </div>
-                <span className={`chip ${b.active !== false ? 'chip-em' : 'chip-red'}`}><span className="dot" />{b.active !== false ? 'On' : 'Off'}</span>
+                <span className={`chip ${(b.publish_days || []).length ? 'chip-em' : 'chip-red'}`}><span className="dot" />{(b.publish_days || []).length ? publishDaysLabel(b) : 'Not Publishing'}</span>
               </div>
               <div className="biz-stats">
                 <MiniStat n={b.waiting} label="Waiting" tone={b.waiting ? 'amber' : ''} />
-                <MiniStat n={b.writing} label="Writing" tone={b.writing ? 'blue' : ''} />
+                <MiniStat n={b.scheduled} label="Scheduled" tone={b.scheduled ? 'blue' : ''} />
                 <MiniStat n={b.ideas_ready} label="Ideas" />
                 <MiniStat n={b.rewrites_left || 0} label="Rewrites" tone={b.rewrites_left ? 'blue' : ''} />
               </div>
               <div className="row tiny" style={{ gap: 6, flexWrap: 'wrap' }}>
                 <span className="chip">{b.kind === 'local_service' ? 'Local Business' : 'Online Business'}</span>
-                <span className="chip chip-blue">{next ? `Next ${fmtRun(next, b.timezone)}` : b.active !== false ? 'No Run Times Set' : 'Autopilot Off'}</span>
+                <span className="chip chip-blue">{b.next_slot ? `Next Open Day ${fmtSlot(b.next_slot, b.timezone)}` : 'No Publishing Days Set'}</span>
               </div>
             </button>
           );
@@ -457,10 +493,7 @@ function MiniStat({ n, label, tone }) {
 }
 
 function BusinessDetail({ b, color, setBiz, reload, setToast }) {
-  const [running, setRunning] = useState(false);
   const [saving, setSaving] = useState('');
-  const [nums, setNums] = useState({ max_waiting_review: b.max_waiting_review ?? 2, max_posts_per_month: b.max_posts_per_month ?? 4 });
-  useEffect(() => { setNums({ max_waiting_review: b.max_waiting_review ?? 2, max_posts_per_month: b.max_posts_per_month ?? 4 }); }, [b.slug, b.max_waiting_review, b.max_posts_per_month]);
 
   // Every change saves right away: one click, no Save button.
   async function save(patch, label = 'Saved.') {
@@ -469,79 +502,37 @@ function BusinessDetail({ b, color, setBiz, reload, setToast }) {
     catch (err) { setToast(err.message); }
     setSaving('');
   }
-  async function runNow() {
-    setRunning(true);
-    try { await api('/api/run-now', { method: 'POST', body: { business: b.slug } }); setToast(`${b.name}: run started. Drafts show up in Writing, then Review.`); setTimeout(reload, 20000); }
-    catch (err) { setToast(err.message); }
-    setRunning(false);
-  }
-  const saveNum = (k) => {
-    const v = parseInt(nums[k], 10);
-    if (Number.isFinite(v) && v !== (b[k] ?? (k === 'max_waiting_review' ? 2 : 4))) save({ [k]: v });
-  };
-  const next = b.active !== false ? nextRun(b) : null;
+  const nextm = b.next_slot ? fmtSlot(b.next_slot, b.timezone) : null;
 
   return (
     <div className="stack" style={{ gap: 14 }}>
       <div className="card row-between" style={{ borderLeft: `5px solid ${color}`, flexWrap: 'wrap', gap: 12 }}>
         <div style={{ minWidth: 0 }}>
-          <div className="row" style={{ gap: 8 }}>
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
             <h3>{b.name}</h3>
-            <span className={`chip ${b.active !== false ? 'chip-em' : 'chip-red'}`}><span className="dot" />Autopilot {b.active !== false ? 'On' : 'Off'}</span>
-            <span className="chip chip-blue">{next ? `Next Run ${fmtRun(next, b.timezone)}` : 'No Run Scheduled'}</span>
+            <span className={`chip ${(b.publish_days || []).length ? 'chip-em' : 'chip-red'}`}><span className="dot" />{(b.publish_days || []).length ? publishDaysLabel(b) : 'Not Publishing'}</span>
+            {nextm && <span className="chip chip-blue">Next Open Day {nextm}</span>}
           </div>
           <div className="tiny muted" style={{ marginTop: 4 }}>
             <a href={`https://${b.domain}/blog`} target="_blank" rel="noreferrer">https://{b.domain}/blog</a>
-            {b.last_run_at ? ` · Last run ${timeAgo(b.last_run_at)}: ${runLabel(b.last_run_result)}` : ' · No runs in the last week'}
           </div>
         </div>
-        <div className="row" style={{ gap: 8 }}>
-          <button className="btn" onClick={() => setBiz('all')}>All Businesses</button>
-          <button className="btn btn-primary" onClick={runNow} disabled={running || b.active === false}>{running ? 'Starting...' : 'Run Now'}</button>
-        </div>
+        <button className="btn" onClick={() => setBiz('all')}>All Businesses</button>
       </div>
 
       <div className="grid grid-4">
-        <Stat label="Ideas Ready" value={b.ideas_ready} note={b.allow_ai_topics ? 'Plus topics it plans itself' : 'Only your ideas'} />
-        <Stat label="Rewrites Left" value={b.rewrites_left || 0} note={b.rewrites_left ? 'Done before any new topics' : 'None queued'} />
-        <Stat label="New Drafts, 30 Days" value={`${b.started_30d} of ${b.max_posts_per_month ?? 4}`} note="Rewrites not counted" />
-        <Stat label="Runs Per Week" value={(b.run_hours || []).length * ((b.run_days || []).length || 7)} note={(b.run_hours || []).length ? 'Change it in Schedule below' : 'No run times set'} />
+        <Stat label="Waiting For You" value={b.waiting} note={b.waiting ? 'In Review' : 'All caught up'} />
+        <Stat label="Scheduled" value={b.scheduled || 0} note={b.scheduled ? 'Go live on their own' : 'Nothing queued'} />
+        <Stat label="Ideas Ready" value={b.ideas_suggested || 0} note="Topics the Claude chat writes next" />
+        <Stat label="Next Open Day" value={nextm ? nextm.split(',')[0] : '-'} note={nextm || 'Set publishing days below'} />
       </div>
 
       <div className="grid grid-2">
-        <ScheduleCard b={b} save={save} saving={saving} />
-
-        <div className="stack" style={{ gap: 14 }}>
-        <div className="card stack" style={{ gap: 14 }}>
-          <h3>Autopilot</h3>
-          <div className="grid grid-2" style={{ gap: 12 }}>
-            <div className="field">
-              <span className="label">Autopilot</span>
-              <Seg value={b.active !== false} onChange={v => save({ active: v }, v ? 'Autopilot on.' : 'Autopilot off.')} choices={[{ value: true, label: 'On' }, { value: false, label: 'Off' }]} />
-            </div>
-            <div className="field">
-              <span className="label">Topics</span>
-              <Seg value={!!b.allow_ai_topics} onChange={v => save({ allow_ai_topics: v })} choices={[{ value: true, label: 'Mine + Planned' }, { value: false, label: 'Only Mine' }]} />
-            </div>
-            <div className="field">
-              <label className="label" htmlFor={`w-${b.slug}`}>Max Drafts Waiting For You</label>
-              <input id={`w-${b.slug}`} className="input input-num" type="number" min={0} max={20} value={nums.max_waiting_review}
-                onChange={e => setNums(n => ({ ...n, max_waiting_review: e.target.value }))} onBlur={() => saveNum('max_waiting_review')} />
-            </div>
-            <div className="field">
-              <label className="label" htmlFor={`m-${b.slug}`}>Max New Posts Per 30 Days</label>
-              <input id={`m-${b.slug}`} className="input input-num" type="number" min={0} max={60} value={nums.max_posts_per_month}
-                onChange={e => setNums(n => ({ ...n, max_posts_per_month: e.target.value }))} onBlur={() => saveNum('max_posts_per_month')} />
-            </div>
-          </div>
-          <div className="tiny muted">A run stops starting new drafts once this many are waiting for you. Rewrites of live posts do not count toward the 30-day limit. Nothing goes live until you approve it.</div>
-        </div>
-
+        <PublishingCard b={b} save={save} saving={saving} />
         <div className="card">
           {b.kind === 'local_service'
             ? <LocalKnowledge b={b} setToast={setToast} />
             : <KnowledgeSource b={b} save={save} />}
-        </div>
         </div>
       </div>
     </div>
@@ -555,6 +546,45 @@ const PRESETS = [
   { label: 'Once A Day', hours: [9] },
   { label: 'No Runs', hours: [] },
 ];
+
+function PublishingCard({ b, save, saving }) {
+  const days = b.publish_days || [];
+  const hour = b.publish_hour ?? 8;
+  const tz = TIMEZONES.find(t => t.value === b.timezone) || TIMEZONES[3];
+  const toggle = (list, v) => (list.includes(v) ? list.filter(x => x !== v) : [...list, v]).sort((a, c) => a - c);
+  const HOURS = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];
+  return (
+    <div className="card stack" style={{ gap: 12 }}>
+      <div className="row-between" style={{ flexWrap: 'wrap', gap: 8 }}>
+        <h3>Publishing Schedule</h3>
+        <Seg value={tz.value} onChange={v => save({ timezone: v }, `Times are now ${TIMEZONES.find(t => t.value === v).label}.`)} choices={TIMEZONES.map(t => ({ value: t.value, label: t.label }))} />
+      </div>
+      <div className="small">
+        {days.length
+          ? <>Posts go live <b>{days.length === 1 ? 'once a week' : `${days.length} times a week`}</b>, {days.map(d => DAY_NAMES[d]).join(' and ')} at <b>{hourLabel(hour)} {tz.label}</b>. Each post handed over takes the next open day.</>
+          : <span className="bad">No publishing days. A Claude chat cannot hand over posts until you pick at least one.</span>}
+      </div>
+      <div>
+        <div className="label" style={{ marginBottom: 6 }}>Days</div>
+        <div className="day-grid">
+          {DAY_NAMES.map((d, i) => (
+            <button key={d} className={`pill-toggle ${days.includes(i) ? 'on' : ''}`} disabled={!!saving}
+              onClick={() => save({ publish_days: toggle(days, i) })}>{d}</button>
+          ))}
+        </div>
+      </div>
+      <div>
+        <div className="label" style={{ marginBottom: 6 }}>Time ({tz.label})</div>
+        <div className="hour-grid">
+          {HOURS.map(h => (
+            <button key={h} className={`pill-toggle ${hour === h ? 'on' : ''}`} disabled={!!saving} onClick={() => save({ publish_hour: h })}>{hourLabel(h)}</button>
+          ))}
+        </div>
+      </div>
+      <div className="tiny muted">One post a week per site is the starting point: the farm's own numbers showed more posts did not bring more clicks. Add a second day once a site's Search Console numbers justify it.</div>
+    </div>
+  );
+}
 
 function ScheduleCard({ b, save, saving }) {
   const hours = b.run_hours || [];
@@ -636,6 +666,17 @@ const BIZ_COLORS = ['#0e9f6e', '#1d4ed8', '#b45309', '#7c3aed', '#be123c', '#0f7
 function bizColor(businesses, slug) {
   const i = [...businesses].map(b => b.slug).sort().indexOf(slug);
   return BIZ_COLORS[(i < 0 ? 0 : i) % BIZ_COLORS.length];
+}
+
+// "Tue Dec 15, 8 AM" in the business's own time zone.
+function fmtSlot(iso, timezone) {
+  if (!iso) return '';
+  return new Intl.DateTimeFormat('en-US', { timeZone: timezone || 'America/New_York', weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric' }).format(new Date(iso));
+}
+
+function publishDaysLabel(b) {
+  const days = b.publish_days || [];
+  return days.length === 1 ? `Every ${DAY_NAMES[days[0]]}` : days.map(d => DAY_NAMES[d]).join(' + ');
 }
 
 function fmtRun(date, timezone) {

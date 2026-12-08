@@ -76,6 +76,13 @@ export default function ReviewPage({ params }) {
     setBusy('');
   }
 
+  async function keepSchedule() {
+    setBusy('keep');
+    try { await api('/api/review', { method: 'POST', body: { id, action: 'keep_schedule' } }); setToast('Kept on the schedule.'); await load(); }
+    catch (err) { setToast(err.message); }
+    setBusy('');
+  }
+
   async function reject() {
     setBusy('reject');
     try {
@@ -98,7 +105,12 @@ export default function ReviewPage({ params }) {
   if (!data) return <div className="shell"><BackLink /><div className="card empty"><span className="spin" /></div></div>;
 
   const { post, business, review, research } = data;
-  const decidable = ['awaiting_review', 'revision_needed'].includes(post.status);
+  const decidable = ['awaiting_review', 'revision_needed', 'scheduled'].includes(post.status);
+  const byHand = post.origin === 'by_hand';
+  const scheduled = post.status === 'scheduled';
+  const canKeep = byHand && post.status === 'revision_needed' && !!post.scheduled_for;
+  const when = post.scheduled_for ? new Intl.DateTimeFormat('en-US', { timeZone: business.timezone || 'America/New_York', weekday: 'long', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(new Date(post.scheduled_for)) : '';
+  const approveLabel = scheduled ? 'Publish Now Instead' : 'Approve And Publish';
   const writing = post.status === 'pending';
   const nextjs = business.publish_mode === 'nextjs';
   const editsDirty = title !== (post.title || '') || desc !== (post.meta_description || '');
@@ -122,6 +134,21 @@ export default function ReviewPage({ params }) {
         <div className="notice notice-em" style={{ marginBottom: 14 }}>
           <b>Published.</b> It is live at <a href={done.url} target="_blank" rel="noreferrer">{done.url}</a>
           {done.warnings?.length > 0 && <div className="tiny" style={{ marginTop: 4 }}>Notes: {done.warnings.join('; ')}</div>}
+        </div>
+      )}
+      {!done && scheduled && (
+        <div className="notice notice-em" style={{ marginBottom: 14 }}>
+          <b>Scheduled.</b> It goes live on its own {when}. Nothing to do unless you want to change something.
+        </div>
+      )}
+      {!done && post.status === 'submitted' && (
+        <div className="notice notice-em" style={{ marginBottom: 14 }}>
+          <b>Handed over for {when}.</b> The site checks run within the hour.
+        </div>
+      )}
+      {!done && canKeep && (
+        <div className="notice notice-amber" style={{ marginBottom: 14 }}>
+          <b>The site checks found problems</b> (listed below the post), so it is off the schedule for {when}. Ask the Claude chat to fix them and hand it over again, or keep the date anyway.
         </div>
       )}
       {done?.kind === 'rejected' && <div className="notice notice-amber" style={{ marginBottom: 14 }}>Rejected. Your reason is saved so future drafts avoid the same problem.</div>}
@@ -155,11 +182,17 @@ export default function ReviewPage({ params }) {
         <aside className="review-side">
           {decidable && (
             <div className="card stack desk-actions">
-              <button className="btn btn-primary btn-lg btn-block" disabled={!!busy || !!progress} onClick={approve}>{busy === 'approve' ? 'Publishing...' : 'Approve And Publish'}</button>
-              <div className="grid grid-2" style={{ gap: 8 }}>
-                <button className="btn btn-block" disabled={!!busy || !!progress} onClick={() => setPanel('changes')}>Request Changes</button>
-                <button className="btn btn-block btn-danger" disabled={!!busy || !!progress} onClick={() => setPanel('reject')}>Reject</button>
-              </div>
+              <button className="btn btn-primary btn-lg btn-block" disabled={!!busy || !!progress} onClick={approve}>{busy === 'approve' ? 'Publishing...' : approveLabel}</button>
+              {byHand && !canKeep ? (
+                <button className="btn btn-block btn-danger" disabled={!!busy || !!progress} onClick={() => setPanel('reject')}>{scheduled ? 'Take It Off The Schedule' : 'Reject'}</button>
+              ) : (
+                <div className="grid grid-2" style={{ gap: 8 }}>
+                  {canKeep
+                    ? <button className="btn btn-block" disabled={!!busy || !!progress} onClick={keepSchedule}>{busy === 'keep' ? 'Saving...' : 'Keep The Date'}</button>
+                    : <button className="btn btn-block" disabled={!!busy || !!progress} onClick={() => setPanel('changes')}>Request Changes</button>}
+                  <button className="btn btn-block btn-danger" disabled={!!busy || !!progress} onClick={() => setPanel('reject')}>Reject</button>
+                </div>
+              )}
             </div>
           )}
           <div className="card stack">
@@ -238,9 +271,11 @@ export default function ReviewPage({ params }) {
 
       {decidable && (
         <div className="actionbar">
-          <button className="btn btn-danger" disabled={!!busy || !!progress} onClick={() => setPanel('reject')}>Reject</button>
-          <button className="btn" disabled={!!busy || !!progress} onClick={() => setPanel('changes')}>Changes</button>
-          <button className="btn btn-primary" disabled={!!busy || !!progress} onClick={approve}>{busy === 'approve' ? 'Publishing' : 'Approve'}</button>
+          <button className="btn btn-danger" disabled={!!busy || !!progress} onClick={() => setPanel('reject')}>{scheduled ? 'Unschedule' : 'Reject'}</button>
+          {canKeep
+            ? <button className="btn" disabled={!!busy || !!progress} onClick={keepSchedule}>Keep Date</button>
+            : !byHand && <button className="btn" disabled={!!busy || !!progress} onClick={() => setPanel('changes')}>Changes</button>}
+          <button className="btn btn-primary" disabled={!!busy || !!progress} onClick={approve}>{busy === 'approve' ? 'Publishing' : scheduled ? 'Publish Now' : 'Approve'}</button>
         </div>
       )}
 
@@ -281,6 +316,8 @@ function StatusChip({ status }) {
     revision_needed: ['chip-amber', 'Needs A Look'],
     pending: ['chip-blue', 'Being Written'],
     approved: ['chip-blue', 'Publishing'],
+    submitted: ['chip-blue', 'Being Checked'],
+    scheduled: ['chip-em', 'Scheduled'],
     published: ['chip-em', 'Published'],
     rejected: ['chip-red', 'Rejected'],
     archived: ['', 'Archived'],

@@ -446,7 +446,7 @@ async function localContext(biz, excludeIds = []) {
   const siblings = biz.market
     ? ((await supabase.from('blog_businesses').select('id, name, domain, phone').eq('market', biz.market).neq('id', biz.id)).data || [])
     : [];
-  let q = supabase.from('blog_generated_posts').select('title').eq('business_id', biz.id).in('status', ['published', 'awaiting_review', 'revision_needed', 'approved']);
+  let q = supabase.from('blog_generated_posts').select('title').eq('business_id', biz.id).in('status', ['published', 'awaiting_review', 'revision_needed', 'approved', 'submitted', 'scheduled']);
   const skip = [].concat(excludeIds || []).filter(Boolean);
   if (skip.length) q = q.not('id', 'in', `(${skip.join(',')})`);
   const { data: titles } = await q;
@@ -589,7 +589,6 @@ export async function importFinishedPost(businessSlug, source) {
   const { data: idea } = keyword ? await supabase.from('blog_content_queue')
     .select('id').eq('business_id', biz.id).eq('status', 'queued').ilike('target_keyword', keyword).limit(1).maybeSingle() : { data: null };
 
-  const t0 = Date.now();
   const { data: post, error } = await supabase.from('blog_generated_posts').insert({
     business_id: biz.id,
     title: metadata.title,
@@ -605,11 +604,27 @@ export async function importFinishedPost(businessSlug, source) {
     word_count: 0,
   }).select().single();
   if (error) throw new Error(`Could not save the post: ${error.message}`);
+  if (idea) await supabase.from('blog_content_queue').update({ status: 'in_review', generated_post_id: post.id }).eq('id', idea.id);
 
+  return checkHandWritten(post, biz);
+}
+
+/**
+ * Site checks (no AI) for a post written by hand. Passing posts with a publish
+ * date become 'scheduled' (the hourly publisher puts them live on the day);
+ * passing posts without one wait in Review. Failing posts wait in Review with
+ * the reasons, and Gibson gets a text.
+ */
+export async function checkHandWritten(post, biz) {
+  const t0 = Date.now();
+  const text = post.source_content || '';
   const prepared = await prepareForSite(text, post, biz, { noAi: true });
   const errors = prepared.validation.errors || [];
+  const scheduled = !errors.length && post.scheduled_for;
   const summary = errors.length
     ? 'Written by hand. The site checks found problems to fix before it goes live.'
+    : scheduled
+    ? 'Written by hand. The site checks passed and it is scheduled.'
     : 'Written by hand. The site checks passed. The facts were not checked by the editor, so read it before approving.';
   const { data: done } = await supabase.from('blog_generated_posts').update({
     title: prepared.metadata.title,
@@ -626,11 +641,11 @@ export async function importFinishedPost(businessSlug, source) {
     validation: prepared.validation,
     qc_notes: JSON.stringify({ verdict: errors.length ? 'REVISE' : 'PASS', summary, scores: {}, fact_errors: [], issues: [], suggestions: [], hallucination_flags: [], validation: prepared.validation }),
     qc_passed: !errors.length,
-    status: errors.length ? 'revision_needed' : 'awaiting_review',
+    status: errors.length ? 'revision_needed' : scheduled ? 'scheduled' : 'awaiting_review',
     updated_at: new Date().toISOString(),
   }).eq('id', post.id).select().single();
-  if (idea) await supabase.from('blog_content_queue').update({ status: 'in_review', generated_post_id: post.id }).eq('id', idea.id);
-  await logStep(post.id, 'import', errors.length ? 'flagged' : 'ready', { errors, warnings: prepared.validation.warnings }, Date.now() - t0);
+  await logStep(post.id, 'import', errors.length ? 'flagged' : scheduled ? 'scheduled' : 'ready', { errors, warnings: prepared.validation.warnings }, Date.now() - t0);
+  if (errors.length && post.scheduled_for) await notifyReviewReady(done, biz).catch(() => null);
   return { post: done, validation: prepared.validation };
 }
 

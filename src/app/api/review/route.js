@@ -15,7 +15,7 @@ export async function GET(request) {
   const id = new URL(request.url).searchParams.get('id');
   if (!id) return NextResponse.json({ error: 'id is required' }, { status: 400 });
   const { data: post } = await supabase.from('blog_generated_posts')
-    .select('*, blog_businesses(id, slug, name, domain, publish_mode, blog_file_prefix)')
+    .select('*, blog_businesses(id, slug, name, domain, publish_mode, blog_file_prefix, timezone)')
     .eq('id', id).maybeSingle();
   if (!post) return NextResponse.json({ error: 'Post not found' }, { status: 404 });
 
@@ -39,9 +39,9 @@ export async function GET(request) {
       primary_keyword: post.primary_keyword, category: post.category, excerpt: post.excerpt,
       word_count: post.word_count, created_at: post.created_at, publish_date: post.publish_date,
       reviewed_at: post.reviewed_at, review_notes: post.review_notes, revision_count: post.revision_count,
-      html: articleOnly(post.html_content || ''), origin: post.origin,
+      html: articleOnly(post.html_content || ''), origin: post.origin, scheduled_for: post.scheduled_for,
     },
-    business: { slug: biz.slug, name: biz.name, domain: biz.domain, publish_mode: biz.publish_mode },
+    business: { slug: biz.slug, name: biz.name, domain: biz.domain, publish_mode: biz.publish_mode, timezone: biz.timezone },
     liveUrl,
     rewriteOf,
     review: {
@@ -107,7 +107,7 @@ export async function POST(request) {
     if (action === 'approve') {
       const { data: post } = await supabase.from('blog_generated_posts').select('id, status, generation_prompt').eq('id', id).single();
       if (!post) return NextResponse.json({ error: 'Post not found' }, { status: 404 });
-      if (!['awaiting_review', 'revision_needed', 'approved'].includes(post.status)) {
+      if (!['awaiting_review', 'revision_needed', 'approved', 'scheduled'].includes(post.status)) {
         return NextResponse.json({ error: `This post is ${post.status}, it can't be approved from here.` }, { status: 409 });
       }
       // Mark approved first so a publish hiccup is retried by the autopilot
@@ -125,6 +125,14 @@ export async function POST(request) {
 
     if (action === 'changes') {
       await requestChanges(id, body.notes);
+      return NextResponse.json({ ok: true });
+    }
+
+    // A hand-written post that failed a site check: keep its publishing day anyway.
+    if (action === 'keep_schedule') {
+      const { data: post } = await supabase.from('blog_generated_posts').select('id, status, scheduled_for').eq('id', id).single();
+      if (!post?.scheduled_for || post.status !== 'revision_needed') return NextResponse.json({ error: 'This post has no publishing day to keep.' }, { status: 409 });
+      await supabase.from('blog_generated_posts').update({ status: 'scheduled', reviewed_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq('id', id);
       return NextResponse.json({ ok: true });
     }
 

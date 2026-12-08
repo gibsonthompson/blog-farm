@@ -5,7 +5,7 @@ import { TIMEZONES } from '@/lib/schedule.js';
 
 /**
  * GET  /api/businesses?knowledge=slug   checks that business's knowledge source
- * POST { slug, active, allow_ai_topics, max_waiting_review, max_posts_per_month, knowledge_url, run_hours, run_days, timezone }
+ * POST { slug, active, allow_ai_topics, max_waiting_review, max_posts_per_month, knowledge_url, run_hours, run_days, publish_days, publish_hour, timezone }
  */
 export async function GET(request) {
   const slug = new URL(request.url).searchParams.get('knowledge');
@@ -38,6 +38,9 @@ export async function POST(request) {
     if (!d.length) return NextResponse.json({ error: 'Pick at least one day' }, { status: 400 });
     u.run_days = d;
   }
+  // Publishing: the weekdays (0 = Sunday) and the hour scheduled posts go live.
+  if (body.publish_days !== undefined) u.publish_days = ints(body.publish_days, 0, 6);
+  if (body.publish_hour !== undefined && Number.isFinite(parseInt(body.publish_hour, 10))) u.publish_hour = int(body.publish_hour, 0, 23);
   if (typeof body.timezone === 'string') {
     if (!TIMEZONES.some(t => t.value === body.timezone)) return NextResponse.json({ error: 'Unknown time zone' }, { status: 400 });
     u.timezone = body.timezone;

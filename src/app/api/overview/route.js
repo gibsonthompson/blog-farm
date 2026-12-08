@@ -13,7 +13,7 @@ function parse(text) { try { return JSON.parse(text || ''); } catch { return {};
  */
 export async function GET() {
   const { data: businesses } = await supabase.from('blog_businesses')
-    .select('id, slug, name, domain, active, publish_mode, blog_file_prefix, knowledge_url, max_waiting_review, max_posts_per_month, allow_ai_topics, kind, market, run_hours, run_days, timezone, short_name')
+    .select('id, slug, name, domain, active, publish_mode, blog_file_prefix, knowledge_url, max_waiting_review, max_posts_per_month, allow_ai_topics, kind, market, run_hours, run_days, timezone, short_name, publish_days, publish_hour')
     .order('name');
   const bizById = new Map((businesses || []).map(b => [b.id, b]));
 
@@ -39,6 +39,27 @@ export async function GET() {
     };
     if (p.status === 'pending') inProgress.push(row); else review.push(row);
   }
+
+  // Handed over and waiting for their publish day.
+  const { data: sched } = await supabase.from('blog_generated_posts')
+    .select('id, business_id, title, slug, status, scheduled_for, word_count')
+    .in('status', ['submitted', 'scheduled'])
+    .order('scheduled_for', { ascending: true });
+  const scheduled = (sched || []).map(p => {
+    const biz = bizById.get(p.business_id);
+    return {
+      id: p.id, title: p.title, slug: p.slug, status: p.status, scheduled_for: p.scheduled_for, word_count: p.word_count,
+      url: biz ? `https://${biz.domain}/blog/${p.slug}` : null,
+      business: biz ? { slug: biz.slug, name: biz.name, timezone: biz.timezone } : null,
+    };
+  });
+
+  // Next open publishing day per business.
+  const nextSlot = new Map();
+  await Promise.all((businesses || []).filter(b => (b.publish_days || []).length).map(async b => {
+    const { data } = await supabase.rpc('blog_next_slot', { p_business_id: b.id });
+    if (data) nextSlot.set(b.id, data);
+  }));
 
   // Published in the last 120 days, farm and hand-built, with GSC numbers.
   const since = new Date(Date.now() - 120 * 24 * 60 * 60 * 1000).toISOString().split('T')[0];
@@ -104,6 +125,8 @@ export async function GET() {
     ...b,
     waiting: review.filter(r => r.business?.slug === b.slug).length,
     writing: inProgress.filter(r => r.business?.slug === b.slug).length,
+    scheduled: scheduled.filter(r => r.business?.slug === b.slug).length,
+    next_slot: nextSlot.get(b.id) || null,
     started_30d: (recent || []).filter(r => r.business_id === b.id).length,
     ideas_ready: (ideas || []).filter(i => i.business_id === b.id && i.status === 'pending' && !i.rewrite_post_id).length,
     rewrites_left: (ideas || []).filter(i => i.business_id === b.id && i.rewrite_post_id).length,
@@ -114,6 +137,7 @@ export async function GET() {
     businesses: bizRows,
     review,
     inProgress,
+    scheduled,
     published,
     publishedThisMonth: (pubs || []).filter(p => p.publish_date >= monthAgo.split('T')[0]).length,
     snapshotDate: lastSnap?.snapshot_date || null,
