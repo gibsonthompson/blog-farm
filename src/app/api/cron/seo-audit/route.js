@@ -39,7 +39,8 @@ export async function GET(request) {
     if (slug) {
       biz = (await supabase.from('blog_businesses').select('*').eq('slug', slug).single()).data;
     } else {
-      const { data: all } = await supabase.from('blog_businesses').select('*').eq('active', true);
+      // Every business, on or off: the farm no longer writes, but the audit (no AI) keeps running.
+      const { data: all } = await supabase.from('blog_businesses').select('*');
       const ages = [];
       for (const b of all || []) {
         const { data: lastRow } = await supabase.from('blog_seo_audits').select('run_at').eq('business_id', b.id).order('run_at', { ascending: false }).limit(1).maybeSingle();
@@ -50,7 +51,7 @@ export async function GET(request) {
     }
     if (!biz) {
       if (knowledge) await supabase.from('blog_cron_logs').insert({ business_slug: 'all', is_vercel_cron: true, auth_present: true, auth_match: true, result: `knowledge refresh: ${JSON.stringify(knowledge)}`.slice(0, 500) }).then(() => {}, () => {});
-      return NextResponse.json({ success: true, knowledge, skipped: 'Every active business was audited in the last 6 days' });
+      return NextResponse.json({ success: true, knowledge, skipped: 'Every business was audited in the last 6 days' });
     }
     // Keep the farm's list of live posts in line with the site before crawling.
     let sync = null;

@@ -12,7 +12,16 @@ import {
   TEMPLATE_INSTRUCTIONS,
 } from '../templates/callbird-blog-template.js';
 
-const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+// Created on first use, so the dashboard, review and publishing keep working
+// with no Anthropic key set (AI writing switched off).
+let client = null;
+const anthropic = {
+  get messages() {
+    if (!process.env.ANTHROPIC_API_KEY) throw new Error('AI writing is switched off. Use Write A Post to write it in Claude by hand');
+    client = client || new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+    return client.messages;
+  },
+};
 
 /*
  * WHY THESE PROMPTS LOOK THE WAY THEY DO (Dec 2026 rebuild)
@@ -702,4 +711,127 @@ export function injectFaqSchema(html, metadata, domain, blogPrefix, authorName =
 
   const schemaTag = `<script type="application/ld+json">${JSON.stringify(fullSchema)}</script>`;
   return html.replace('</head>', `${schemaTag}\n</head>`);
+}
+// ─────────────────────────────────────────────────────────
+//  WRITING BRIEF (for writing by hand in Claude Code or claude.ai)
+// ─────────────────────────────────────────────────────────
+
+/**
+ * Everything the farm's writer would get, as one prompt to paste into Claude
+ * Code or claude.ai (on the subscription, where web search costs nothing).
+ * Claude does the research itself, then returns the same two blocks that
+ * Add A Finished Post takes. No API calls here.
+ */
+export async function buildWritingBrief(businessSlug) {
+  const { business: biz, brandKit, linkablePosts, existingPosts, referencePosts } = await loadBusinessContext(businessSlug);
+  const companyName = biz.name || 'the company';
+  const author = authorFor(brandKit, companyName);
+  const links = linkFormat(biz);
+  const local = isLocal(biz);
+  const knowledgeText = await requireKnowledge(biz);
+  const knowledgeLinks = local ? ((await getKnowledgeData(biz).catch(() => null))?.links || []) : [];
+  const feedback = await loadReviewFeedback(biz.id).catch(() => '');
+  let performance = '';
+  try {
+    const patterns = await getWinningPatternsForPrompt(biz.id);
+    if (patterns) performance = `<what_works_on_this_site>\nFrom this site's Search Console data:\n${patterns}\n</what_works_on_this_site>`;
+  } catch { /* no Search Console data yet */ }
+  const seoRules = await rulebookBlock().catch(() => '');
+
+  // Topic ideas waiting for this business (best first).
+  const { data: ideas } = await supabase.from('blog_content_queue')
+    .select('target_keyword, post_type, title_suggestion, notes, priority')
+    .eq('business_id', biz.id).eq('status', 'queued').is('rewrite_post_id', null)
+    .order('priority', { ascending: false, nullsFirst: false }).order('created_at', { ascending: true }).limit(5);
+  const topIdea = ideas?.[0] || null;
+  const rankingNow = topIdea ? await serpBlock(biz.id, topIdea.target_keyword).catch(() => '') : '';
+
+  const existingList = linkablePosts.map(p => `- "${p.title}" -> ${links.prefix}${p.slug}${links.suffix}`).join('\n');
+  const coveredList = existingPosts.map(p => `- ${p.primary_keyword || p.title}`).join('\n');
+  const serviceLinks = knowledgeLinks.length
+    ? knowledgeLinks.map(l => `- ${l.url}${l.title ? ` (${l.title})` : ''}`).join('\n')
+    : JSON.stringify(brandKit?.internal_link_targets || [], null, 2);
+
+  const role = local
+    ? `You write ${companyName}'s blog${author.isOrg ? '' : ` under ${author.name}'s byline`}. You explain the kind of work ${companyName} does to homeowners clearly and accurately. Write as the business ("we") only where it describes what ${companyName} actually offers, and never invent jobs, customers or things you have seen.`
+    : author.isOrg
+    ? `You write for ${author.name}. You know this subject from doing the work, and you write to help the reader, not to fill a keyword slot.`
+    : `You are ${author.name}${author.title ? `, ${author.title} of ${companyName}` : ''}. You know this subject from building and running the business, and you write to help the reader, not to fill a keyword slot.`;
+
+  const topicBlock = ideas?.length
+    ? `Write the first idea below unless your research shows it is weak or already covered by a post in <already_covered>; then take the next one.\n${ideas.map((i, n) => `${n + 1}. "${i.target_keyword}" (${i.post_type || 'guide'})${i.title_suggestion ? `, working title: ${i.title_suggestion}` : ''}${i.notes ? `. Notes: ${i.notes}` : ''}`).join('\n')}\nKeep "primary_keyword" in the metadata exactly as the idea's phrase, so the idea is marked done.`
+    : `There is no idea waiting. Pick one topic real ${local ? 'homeowners in the service area' : 'buyers'} search for that the site does not cover yet (see <already_covered>), using <what_works_on_this_site> and the business knowledge. Say which topic you picked and why in one line before the two blocks.`;
+  const keywordForFormat = topIdea?.target_keyword || 'the topic you picked';
+  const typeForFormat = topIdea?.post_type || 'guide';
+
+  return `<role>${role}</role>
+
+<reader>${brandKit?.target_audience || ''}</reader>
+
+${knowledgeBlock(knowledgeText, companyName, biz)}
+
+<company>
+${companyContext(brandKit, biz, knowledgeText)}
+</company>
+
+<brand_voice>${brandKit?.brand_voice || 'Direct, specific, friendly, confident without hype.'}</brand_voice>
+
+${brandKit?.content_strategy ? `<business_rules>\nRules specific to this business. Follow them, except that the business knowledge wins on any fact.\n${brandKit.content_strategy}\n</business_rules>` : ''}
+
+${(brandKit?.dos || []).length || (brandKit?.donts || []).length ? `<dos_and_donts>
+${(brandKit.dos || []).map(d => `Do: ${d}`).join('\n')}
+${(brandKit.donts || []).map(d => `Don't: ${d}`).join('\n')}
+</dos_and_donts>` : ''}
+
+${feedback}
+
+${performance}
+
+${seoRules}
+
+${rankingNow}
+
+<topic>
+${topicBlock}
+</topic>
+
+<already_covered>
+Topics this site already has a post on (do not write another one on these):
+${coveredList || '(none yet)'}
+</already_covered>
+
+<research_first>
+Before writing, research with web search:
+1. Search the topic and read the top results. Note what the searcher wants, what those pages miss, and the questions readers ask.
+2. Every statistic, market price, local fact, rule, rebate or fee you use needs a real page you opened that states it. Keep its link and cite it in the post. If you cannot find a source, leave the number out or say it in general terms.
+3. Every fact about ${companyName} comes only from the business knowledge above, never from search results or memory.
+4. Decide the single most useful thing this post tells the reader that the top results do not, and build the post around it.
+</research_first>
+
+<links>
+Internal blog posts you may link to (2 to 4 where genuinely relevant, only these slugs):
+${existingList || '(none yet)'}
+
+${local ? 'Website pages (the only service, city and contact pages that exist; link with the path, for example /services/mowing)' : 'Service pages'}:
+${serviceLinks}
+
+External links: only pages you opened during research.
+</links>
+
+${styleExamples(referencePosts)}
+
+<assignment>
+Post type guidance: ${postTypeGuidance(typeForFormat, companyName)}
+Author byline: ${author.name}${author.isOrg ? ' (organization)' : ''}.
+</assignment>
+
+${WRITING_RULES}
+
+${local ? LOCAL_RULES(companyName) : ''}
+
+${OUTPUT_FORMAT(keywordForFormat, typeForFormat, local).replace('LINK_PREFIX', links.prefix).replace('LINK_SUFFIX', links.suffix)}
+
+<finish>
+Check your draft against every rule above before returning it: no em dashes, no invented experience, every number has a source link, prices for ${companyName} only from the business knowledge, the FAQ section is there. Then return only the two blocks (in one code block if you can, so it copies cleanly).
+</finish>`.replace(/\n{3,}/g, '\n\n');
 }

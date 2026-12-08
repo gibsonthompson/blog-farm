@@ -5,7 +5,16 @@ import { requireKnowledge, isLocal } from './knowledge.js';
 import { authorFor } from './claude.js';
 import { rulebookBlock } from './seo-research.js';
 
-const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+// Created on first use, so the dashboard, review and publishing keep working
+// with no Anthropic key set (AI writing switched off).
+let client = null;
+const anthropic = {
+  get messages() {
+    if (!process.env.ANTHROPIC_API_KEY) throw new Error('AI writing is switched off. Use Write A Post to write it in Claude by hand');
+    client = client || new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
+    return client.messages;
+  },
+};
 
 /**
  * The editor review. Runs on every finished draft before it reaches Gibson.

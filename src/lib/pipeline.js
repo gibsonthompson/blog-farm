@@ -486,7 +486,7 @@ export async function siblingConflict(biz, keyword) {
   return null;
 }
 
-async function prepareForSite(source, post, biz) {
+async function prepareForSite(source, post, biz, opts = {}) {
   const metadata = extractMetadata(source, post);
   // Keep the slug the draft started with unless the writer's slug is clearly better
   // and free. Changing slugs late breaks queue links, so prefer stability.
@@ -529,7 +529,7 @@ async function prepareForSite(source, post, biz) {
   errors.push(...seoHardChecks(html, metadata, limitsFrom(await latestRulebook().catch(() => null))));
 
   // A rewrite replaces its own post, so it is not checked for overlap with it.
-  if (!post.rewrite_of) try {
+  if (!post.rewrite_of && !opts.noAi) try {
     const dup = await validatePostUniqueness(biz.id, metadata.title, metadata.primary_keyword || post.primary_keyword, slug, { excludeId: post.id });
     if (dup && dup.safe === false) warnings.push(`Possible overlap with an existing post: ${dup.reason}`);
   } catch { /* dedup is advisory here */ }
@@ -549,6 +549,91 @@ function appendNote(existing, note) {
 
 // Queue a revision with Gibson's notes. The caller then runs runNextStep until
 // the draft is back in review.
+// ─────────────────────────────────────────────────────────
+//  ADD A FINISHED POST (written by hand, no AI)
+// ─────────────────────────────────────────────────────────
+
+/**
+ * Takes a post written outside the farm (Claude Code, by hand) in the same
+ * two-block format, runs the site checks only (no AI), and puts it in Review.
+ * Approving it there publishes it the normal way.
+ */
+export async function importFinishedPost(businessSlug, source) {
+  const text = String(source || '').trim();
+  if (!/<metadata>[\s\S]*<\/metadata>/i.test(text) || !/<content>[\s\S]*<\/content>/i.test(text)) {
+    throw new Error('Paste the whole post: a <metadata> block and a <content> block');
+  }
+  const { data: biz } = await supabase.from('blog_businesses').select('*').eq('slug', businessSlug).single();
+  if (!biz) throw new Error(`Business "${businessSlug}" not found`);
+  if ((biz.publish_mode || 'static') !== 'nextjs') {
+    throw new Error(`${biz.name} uses static HTML pages. Add the post file to its website repo instead`);
+  }
+
+  const metadata = extractMetadata(text, {});
+  if (metadata._unparsed || !metadata.title) throw new Error('The metadata block is not valid JSON (check quotes and commas)');
+  const slug = slugify(metadata.slug || metadata.title);
+  if (!slug) throw new Error('The post needs a slug or a title');
+
+  const { data: sameSlug } = await supabase.from('blog_generated_posts')
+    .select('id, title, status').eq('business_id', biz.id).eq('slug', slug);
+  const taken = (sameSlug || []).find(r => !['rejected', 'archived'].includes(r.status));
+  if (taken) throw new Error(`The address /blog/${slug} is already used by "${taken.title}" (${taken.status}). Change the slug`);
+  const dead = (sameSlug || []).map(r => r.id);
+  if (dead.length) await supabase.from('blog_generated_posts').update({ slug: `${slug}-old-${Date.now().toString(36)}` }).in('id', dead);
+  try { await syncSite(biz); } catch (err) { console.warn(`[site-sync] ${biz.slug}: ${err.message}`); }
+  const address = await addressConflict(biz, slug);
+  if (address) throw new Error(address);
+
+  // The idea it was written from, if any (the brief keeps the idea's phrase as the keyword).
+  const keyword = String(metadata.primary_keyword || '').trim();
+  const { data: idea } = keyword ? await supabase.from('blog_content_queue')
+    .select('id').eq('business_id', biz.id).eq('status', 'queued').ilike('target_keyword', keyword).limit(1).maybeSingle() : { data: null };
+
+  const t0 = Date.now();
+  const { data: post, error } = await supabase.from('blog_generated_posts').insert({
+    business_id: biz.id,
+    title: metadata.title,
+    slug,
+    primary_keyword: metadata.primary_keyword || metadata.title,
+    category: metadata.category || 'guide',
+    html_content: '',
+    source_content: text,
+    status: 'pending',
+    pipeline_step: 4,
+    origin: 'by_hand',
+    generation_prompt: JSON.stringify({ targetKeyword: metadata.primary_keyword || metadata.title, byHand: true, queueId: idea?.id || null }),
+    word_count: 0,
+  }).select().single();
+  if (error) throw new Error(`Could not save the post: ${error.message}`);
+
+  const prepared = await prepareForSite(text, post, biz, { noAi: true });
+  const errors = prepared.validation.errors || [];
+  const summary = errors.length
+    ? 'Written by hand. The site checks found problems to fix before it goes live.'
+    : 'Written by hand. The site checks passed. The facts were not checked by the editor, so read it before approving.';
+  const { data: done } = await supabase.from('blog_generated_posts').update({
+    title: prepared.metadata.title,
+    slug: prepared.slug,
+    meta_description: prepared.metadata.meta_description || null,
+    primary_keyword: prepared.metadata.primary_keyword || post.primary_keyword,
+    secondary_keywords: prepared.metadata.secondary_keywords || [],
+    category: prepared.metadata.category || post.category,
+    read_time: prepared.metadata.read_time || null,
+    emoji: prepared.metadata.emoji || null,
+    excerpt: prepared.metadata.excerpt || null,
+    html_content: prepared.html,
+    word_count: wordCount(prepared.html),
+    validation: prepared.validation,
+    qc_notes: JSON.stringify({ verdict: errors.length ? 'REVISE' : 'PASS', summary, scores: {}, fact_errors: [], issues: [], suggestions: [], hallucination_flags: [], validation: prepared.validation }),
+    qc_passed: !errors.length,
+    status: errors.length ? 'revision_needed' : 'awaiting_review',
+    updated_at: new Date().toISOString(),
+  }).eq('id', post.id).select().single();
+  if (idea) await supabase.from('blog_content_queue').update({ status: 'in_review', generated_post_id: post.id }).eq('id', idea.id);
+  await logStep(post.id, 'import', errors.length ? 'flagged' : 'ready', { errors, warnings: prepared.validation.warnings }, Date.now() - t0);
+  return { post: done, validation: prepared.validation };
+}
+
 export async function requestChanges(postId, notes) {
   if (!String(notes || '').trim()) throw new Error('Say what should change');
   const { data: post } = await supabase.from('blog_generated_posts').select('id, review_notes, status').eq('id', postId).single();

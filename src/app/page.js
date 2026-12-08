@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, Select, Seg, useToast, scoreClass, timeAgo, POST_TYPES, STEP_NAMES } from '@/components/ui.js';
 import WritePost from '@/components/WritePost.js';
+import AddPost from '@/components/AddPost.js';
 import { TIMEZONES, nextRun, hourLabel } from '@/lib/schedule.js';
 
 const TABS = [
@@ -19,6 +20,7 @@ export default function Dashboard() {
   const [tab, setTab] = useState('review');
   const [biz, setBiz] = useState('all');
   const [writer, setWriter] = useState(null); // null | { preset }
+  const [adding, setAdding] = useState(false);
   const [toast, setToast] = useToast();
 
   const load = useCallback(async () => {
@@ -54,7 +56,7 @@ export default function Dashboard() {
             <div className="brand-sub">Nothing goes live until you approve it</div>
           </div>
         </div>
-        <button className="btn btn-primary" onClick={() => setWriter({ preset: null })} disabled={!businesses.length}>Write A Post</button>
+        <button className="btn btn-primary" onClick={() => setAdding(true)} disabled={!businesses.length}>Write A Post</button>
         <button className="btn btn-ghost btn-sm" onClick={logout}>Log Out</button>
       </div>
 
@@ -99,7 +101,7 @@ export default function Dashboard() {
       {data && tab === 'published' && <PublishedTab rows={published} />}
       {data && tab === 'ideas' && (
         <IdeasTab businesses={businesses} biz={biz} setBiz={setBiz} setToast={setToast}
-          onWriteNow={(preset, slug) => setWriter({ preset, slug })} reload={load} />
+          onWriteNow={(preset, slug) => setAdding(slug || true)} reload={load} />
       )}
       {data && tab === 'health' && <HealthTab biz={biz} setToast={setToast} />}
       {data && tab === 'businesses' && <BusinessesTab businesses={businesses} biz={biz} setBiz={setBiz} reload={load} setToast={setToast} />}
@@ -112,6 +114,9 @@ export default function Dashboard() {
           onClose={() => { setWriter(null); load(); }}
           onDone={() => load()}
         />
+      )}
+      {adding && (
+        <AddPost businesses={businesses} defaultBusiness={typeof adding === 'string' ? adding : biz !== 'all' ? biz : null} onClose={() => setAdding(false)} />
       )}
       {toast}
     </div>
