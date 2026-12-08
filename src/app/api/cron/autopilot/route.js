@@ -165,7 +165,7 @@ async function nextTopic(biz) {
   // Rewrites of live posts come first and run as their own pass: while any are
   // queued, no new topics start.
   const { data: rw } = await supabase.from('blog_content_queue')
-    .select('*').eq('business_id', biz.id).eq('status', 'pending').not('rewrite_post_id', 'is', null)
+    .select('*').eq('business_id', biz.id).in('status', ['pending', 'queued']).not('rewrite_post_id', 'is', null)
     .order('priority', { ascending: false, nullsFirst: false }).order('created_at', { ascending: true })
     .limit(1).maybeSingle();
   if (rw) return { keyword: rw.target_keyword, rewritePostId: rw.rewrite_post_id, notes: rw.notes || '', queueId: rw.id };

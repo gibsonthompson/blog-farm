@@ -2,6 +2,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { api, Select, Seg, useToast, scoreClass, timeAgo, POST_TYPES, STEP_NAMES } from '@/components/ui.js';
 import WritePost from '@/components/WritePost.js';
+import { TIMEZONES, nextRun, hourLabel } from '@/lib/schedule.js';
 
 const TABS = [
   { key: 'review', label: 'Review' },
@@ -37,7 +38,6 @@ export default function Dashboard() {
   const published = filter(data?.published || []);
   const clicks = published.reduce((s, p) => s + (p.clicks || 0), 0);
 
-  const bizOptions = [{ value: 'all', label: 'All Businesses' }, ...businesses.map(b => ({ value: b.slug, label: b.name }))];
 
   async function logout() {
     await fetch('/api/login', { method: 'DELETE' });
@@ -54,10 +54,24 @@ export default function Dashboard() {
             <div className="brand-sub">Nothing goes live until you approve it</div>
           </div>
         </div>
-        <Select value={biz} onChange={setBiz} options={bizOptions} ariaLabel="Business" style={{ minWidth: 200 }} />
         <button className="btn btn-primary" onClick={() => setWriter({ preset: null })} disabled={!businesses.length}>Write A Post</button>
         <button className="btn btn-ghost btn-sm" onClick={logout}>Log Out</button>
       </div>
+
+      {businesses.length > 0 && (
+        <div className="biz-bar" role="tablist" aria-label="Business">
+          <button className={`biz-pill ${biz === 'all' ? 'on' : ''}`} onClick={() => setBiz('all')}>All</button>
+          {businesses.map(b => (
+            <button key={b.slug} title={b.name} className={`biz-pill ${biz === b.slug ? 'on' : ''} ${b.active === false ? 'off' : ''}`} onClick={() => setBiz(b.slug)}
+              style={biz === b.slug ? { background: bizColor(businesses, b.slug), borderColor: bizColor(businesses, b.slug), color: '#fff' } : undefined}>
+              <span className="dot" style={{ background: biz === b.slug ? '#fff' : bizColor(businesses, b.slug), flex: 'none' }} />
+              <span className="biz-name">{b.short_name || b.name}</span>
+              {b.waiting > 0 && <span className="biz-count">{b.waiting}</span>}
+              {b.active === false && <span className="tiny" style={{ opacity: 0.7, flex: 'none' }}>Off</span>}
+            </button>
+          ))}
+        </div>
+      )}
 
       {error && <div className="notice notice-red" style={{ marginBottom: 14 }}>{error}</div>}
 
@@ -88,7 +102,7 @@ export default function Dashboard() {
           onWriteNow={(preset, slug) => setWriter({ preset, slug })} reload={load} />
       )}
       {data && tab === 'health' && <HealthTab biz={biz} setToast={setToast} />}
-      {data && tab === 'businesses' && <BusinessesTab businesses={businesses} reload={load} setToast={setToast} />}
+      {data && tab === 'businesses' && <BusinessesTab businesses={businesses} biz={biz} setBiz={setBiz} reload={load} setToast={setToast} />}
 
       {writer && (
         <WritePost
@@ -371,7 +385,13 @@ function IdeasTab({ businesses, biz, setBiz, setToast, onWriteNow, reload }) {
 
 // ── Businesses ───────────────────────────────────────────
 
-function BusinessesTab({ businesses, reload, setToast }) {
+function BusinessesTab({ businesses, biz, setBiz, reload, setToast }) {
+  const current = businesses.find(b => b.slug === biz);
+  if (current) return <BusinessDetail b={current} color={bizColor(businesses, current.slug)} setBiz={setBiz} reload={reload} setToast={setToast} />;
+  return <BusinessOverview businesses={businesses} setBiz={setBiz} setToast={setToast} />;
+}
+
+function BusinessOverview({ businesses, setBiz, setToast }) {
   const [testing, setTesting] = useState(false);
   async function testText() {
     setTesting(true);
@@ -379,8 +399,38 @@ function BusinessesTab({ businesses, reload, setToast }) {
     catch (err) { setToast(err.message); }
     setTesting(false);
   }
+  // Three across when it fills every row, otherwise two across (the grid-2 style
+  // stretches a last lone tile to full width), so no row is left half empty.
+  const cols = businesses.length % 3 === 0 ? 'grid-3' : 'grid-2';
   return (
     <div className="stack" style={{ gap: 14 }}>
+      <div className={`grid ${cols}`}>
+        {businesses.map((b) => {
+          const c = bizColor(businesses, b.slug);
+          const next = b.active !== false ? nextRun(b) : null;
+          return (
+            <button key={b.slug} className="card biz-tile" style={{ borderTop: `4px solid ${c}` }} onClick={() => setBiz(b.slug)}>
+              <div className="row-between" style={{ alignItems: 'flex-start' }}>
+                <div style={{ minWidth: 0, textAlign: 'left' }}>
+                  <h3 style={{ fontSize: 16 }}>{b.name}</h3>
+                  <div className="tiny muted">{b.domain}</div>
+                </div>
+                <span className={`chip ${b.active !== false ? 'chip-em' : 'chip-red'}`}><span className="dot" />{b.active !== false ? 'On' : 'Off'}</span>
+              </div>
+              <div className="biz-stats">
+                <MiniStat n={b.waiting} label="Waiting" tone={b.waiting ? 'amber' : ''} />
+                <MiniStat n={b.writing} label="Writing" tone={b.writing ? 'blue' : ''} />
+                <MiniStat n={b.ideas_ready} label="Ideas" />
+                <MiniStat n={b.rewrites_left || 0} label="Rewrites" tone={b.rewrites_left ? 'blue' : ''} />
+              </div>
+              <div className="row tiny" style={{ gap: 6, flexWrap: 'wrap' }}>
+                <span className="chip">{b.kind === 'local_service' ? 'Local Business' : 'Online Business'}</span>
+                <span className="chip chip-blue">{next ? `Next ${fmtRun(next, b.timezone)}` : b.active !== false ? 'No Run Times Set' : 'Autopilot Off'}</span>
+              </div>
+            </button>
+          );
+        })}
+      </div>
       <div className="card row-between">
         <div>
           <h3>Review Texts</h3>
@@ -388,98 +438,213 @@ function BusinessesTab({ businesses, reload, setToast }) {
         </div>
         <button className="btn" onClick={testText} disabled={testing}>{testing ? 'Sending...' : 'Send Test Text'}</button>
       </div>
+    </div>
+  );
+}
+
+function MiniStat({ n, label, tone }) {
+  return (
+    <div className={`mini-stat ${tone ? `mini-${tone}` : ''}`}>
+      <div className="mini-n">{n ?? 0}</div>
+      <div className="mini-l">{label}</div>
+    </div>
+  );
+}
+
+function BusinessDetail({ b, color, setBiz, reload, setToast }) {
+  const [running, setRunning] = useState(false);
+  const [saving, setSaving] = useState('');
+  const [nums, setNums] = useState({ max_waiting_review: b.max_waiting_review ?? 2, max_posts_per_month: b.max_posts_per_month ?? 4 });
+  useEffect(() => { setNums({ max_waiting_review: b.max_waiting_review ?? 2, max_posts_per_month: b.max_posts_per_month ?? 4 }); }, [b.slug, b.max_waiting_review, b.max_posts_per_month]);
+
+  // Every change saves right away: one click, no Save button.
+  async function save(patch, label = 'Saved.') {
+    setSaving(Object.keys(patch)[0]);
+    try { await api('/api/businesses', { method: 'POST', body: { slug: b.slug, ...patch } }); setToast(label); reload(); }
+    catch (err) { setToast(err.message); }
+    setSaving('');
+  }
+  async function runNow() {
+    setRunning(true);
+    try { await api('/api/run-now', { method: 'POST', body: { business: b.slug } }); setToast(`${b.name}: run started. Drafts show up in Writing, then Review.`); setTimeout(reload, 20000); }
+    catch (err) { setToast(err.message); }
+    setRunning(false);
+  }
+  const saveNum = (k) => {
+    const v = parseInt(nums[k], 10);
+    if (Number.isFinite(v) && v !== (b[k] ?? (k === 'max_waiting_review' ? 2 : 4))) save({ [k]: v });
+  };
+  const next = b.active !== false ? nextRun(b) : null;
+
+  return (
+    <div className="stack" style={{ gap: 14 }}>
+      <div className="card row-between" style={{ borderLeft: `5px solid ${color}`, flexWrap: 'wrap', gap: 12 }}>
+        <div style={{ minWidth: 0 }}>
+          <div className="row" style={{ gap: 8 }}>
+            <h3>{b.name}</h3>
+            <span className={`chip ${b.active !== false ? 'chip-em' : 'chip-red'}`}><span className="dot" />Autopilot {b.active !== false ? 'On' : 'Off'}</span>
+            <span className="chip chip-blue">{next ? `Next Run ${fmtRun(next, b.timezone)}` : 'No Run Scheduled'}</span>
+          </div>
+          <div className="tiny muted" style={{ marginTop: 4 }}>
+            <a href={`https://${b.domain}/blog`} target="_blank" rel="noreferrer">https://{b.domain}/blog</a>
+            {b.last_run_at ? ` · Last run ${timeAgo(b.last_run_at)}: ${runLabel(b.last_run_result)}` : ' · No runs in the last week'}
+          </div>
+        </div>
+        <div className="row" style={{ gap: 8 }}>
+          <button className="btn" onClick={() => setBiz('all')}>All Businesses</button>
+          <button className="btn btn-primary" onClick={runNow} disabled={running || b.active === false}>{running ? 'Starting...' : 'Run Now'}</button>
+        </div>
+      </div>
+
+      <div className="grid grid-4">
+        <Stat label="Ideas Ready" value={b.ideas_ready} note={b.allow_ai_topics ? 'Plus topics it plans itself' : 'Only your ideas'} />
+        <Stat label="Rewrites Left" value={b.rewrites_left || 0} note={b.rewrites_left ? 'Done before any new topics' : 'None queued'} />
+        <Stat label="New Drafts, 30 Days" value={`${b.started_30d} of ${b.max_posts_per_month ?? 4}`} note="Rewrites not counted" />
+        <Stat label="Runs Per Week" value={(b.run_hours || []).length * ((b.run_days || []).length || 7)} note={(b.run_hours || []).length ? 'Change it in Schedule below' : 'No run times set'} />
+      </div>
+
       <div className="grid grid-2">
-        {businesses.map(b => <BusinessCard key={b.slug} b={b} reload={reload} setToast={setToast} />)}
+        <ScheduleCard b={b} save={save} saving={saving} />
+
+        <div className="stack" style={{ gap: 14 }}>
+        <div className="card stack" style={{ gap: 14 }}>
+          <h3>Autopilot</h3>
+          <div className="grid grid-2" style={{ gap: 12 }}>
+            <div className="field">
+              <span className="label">Autopilot</span>
+              <Seg value={b.active !== false} onChange={v => save({ active: v }, v ? 'Autopilot on.' : 'Autopilot off.')} choices={[{ value: true, label: 'On' }, { value: false, label: 'Off' }]} />
+            </div>
+            <div className="field">
+              <span className="label">Topics</span>
+              <Seg value={!!b.allow_ai_topics} onChange={v => save({ allow_ai_topics: v })} choices={[{ value: true, label: 'Mine + Planned' }, { value: false, label: 'Only Mine' }]} />
+            </div>
+            <div className="field">
+              <label className="label" htmlFor={`w-${b.slug}`}>Max Drafts Waiting For You</label>
+              <input id={`w-${b.slug}`} className="input input-num" type="number" min={0} max={20} value={nums.max_waiting_review}
+                onChange={e => setNums(n => ({ ...n, max_waiting_review: e.target.value }))} onBlur={() => saveNum('max_waiting_review')} />
+            </div>
+            <div className="field">
+              <label className="label" htmlFor={`m-${b.slug}`}>Max New Posts Per 30 Days</label>
+              <input id={`m-${b.slug}`} className="input input-num" type="number" min={0} max={60} value={nums.max_posts_per_month}
+                onChange={e => setNums(n => ({ ...n, max_posts_per_month: e.target.value }))} onBlur={() => saveNum('max_posts_per_month')} />
+            </div>
+          </div>
+          <div className="tiny muted">A run stops starting new drafts once this many are waiting for you. Rewrites of live posts do not count toward the 30-day limit. Nothing goes live until you approve it.</div>
+        </div>
+
+        <div className="card">
+          {b.kind === 'local_service'
+            ? <LocalKnowledge b={b} setToast={setToast} />
+            : <KnowledgeSource b={b} save={save} />}
+        </div>
+        </div>
       </div>
     </div>
   );
 }
 
-function BusinessCard({ b, reload, setToast }) {
-  const [form, setForm] = useState({
-    active: b.active !== false,
-    allow_ai_topics: !!b.allow_ai_topics,
-    max_waiting_review: b.max_waiting_review ?? 2,
-    max_posts_per_month: b.max_posts_per_month ?? 4,
-    knowledge_url: b.knowledge_url || '',
-  });
-  const [saving, setSaving] = useState(false);
-  const [kb, setKb] = useState(null);
-  const dirty = useMemo(() => (
-    form.active !== (b.active !== false) || form.allow_ai_topics !== !!b.allow_ai_topics ||
-    String(form.max_waiting_review) !== String(b.max_waiting_review ?? 2) ||
-    String(form.max_posts_per_month) !== String(b.max_posts_per_month ?? 4) ||
-    form.knowledge_url !== (b.knowledge_url || '')
-  ), [form, b]);
-  const set = (k) => (v) => setForm(f => ({ ...f, [k]: v }));
+const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const PRESETS = [
+  { label: 'Every 3 Hours', hours: [6, 9, 12, 15, 18, 21] },
+  { label: 'Twice A Day', hours: [8, 16] },
+  { label: 'Once A Day', hours: [9] },
+  { label: 'No Runs', hours: [] },
+];
 
-  async function save() {
-    setSaving(true);
-    try { await api('/api/businesses', { method: 'POST', body: { slug: b.slug, ...form } }); setToast(`${b.name} saved.`); reload(); }
-    catch (err) { setToast(err.message); }
-    setSaving(false);
-  }
+function ScheduleCard({ b, save, saving }) {
+  const hours = b.run_hours || [];
+  const days = b.run_days?.length ? b.run_days : [0, 1, 2, 3, 4, 5, 6];
+  const tz = TIMEZONES.find(t => t.value === b.timezone) || TIMEZONES[3];
+  const toggle = (list, v) => (list.includes(v) ? list.filter(x => x !== v) : [...list, v]).sort((a, c) => a - c);
+  const same = (a, c) => a.length === c.length && a.every((x, i) => x === c[i]);
+  const next = b.active !== false ? nextRun(b) : null;
+
+  return (
+    <div className="card stack" style={{ gap: 12 }}>
+      <div className="row-between">
+        <h3>Schedule</h3>
+        <Seg value={tz.value} onChange={v => save({ timezone: v }, `Times are now ${TIMEZONES.find(t => t.value === v).label}.`)} choices={TIMEZONES.map(t => ({ value: t.value, label: t.label }))} />
+      </div>
+      <div className="small">
+        {hours.length
+          ? <>Runs <b>{hours.length} time{hours.length === 1 ? '' : 's'} a day</b>, {days.length === 7 ? 'every day' : days.map(d => DAY_NAMES[d]).join(', ')}{next ? <>. Next run <b>{fmtRun(next, b.timezone)}</b>.</> : '.'}</>
+          : <span className="bad">No run times. The autopilot will not run on its own.</span>}
+      </div>
+
+      <div className="preset-row">
+        {PRESETS.map(p => (
+          <button key={p.label} className={`pill-toggle ${same(hours, p.hours) ? 'on' : ''}`} onClick={() => save({ run_hours: p.hours })} disabled={!!saving}>{p.label}</button>
+        ))}
+      </div>
+
+      <div>
+        <div className="label" style={{ marginBottom: 6 }}>Days</div>
+        <div className="day-grid">
+          {DAY_NAMES.map((d, i) => (
+            <button key={d} className={`pill-toggle ${days.includes(i) ? 'on' : ''}`} disabled={!!saving}
+              onClick={() => { const nd = toggle(days, i); if (nd.length) save({ run_days: nd }); }}>{d}</button>
+          ))}
+        </div>
+      </div>
+
+      <div>
+        <div className="label" style={{ marginBottom: 6 }}>Run Times ({tz.label})</div>
+        <div className="hour-grid">
+          {Array.from({ length: 24 }, (_, h) => (
+            <button key={h} className={`pill-toggle ${hours.includes(h) ? 'on' : ''}`} disabled={!!saving} onClick={() => save({ run_hours: toggle(hours, h) })}>{hourLabel(h)}</button>
+          ))}
+        </div>
+      </div>
+      <div className="tiny muted">Each run moves drafts forward (research, writing, checks) and starts the next one when there is room. Runs start about 5 minutes past the hour.</div>
+    </div>
+  );
+}
+
+function KnowledgeSource({ b, save }) {
+  const [url, setUrl] = useState(b.knowledge_url || '');
+  const [kb, setKb] = useState(null);
+  useEffect(() => setUrl(b.knowledge_url || ''), [b.knowledge_url]);
   async function checkKb() {
     setKb('checking');
     try { setKb(await api(`/api/businesses?knowledge=${b.slug}`)); }
     catch (err) { setKb({ connected: false, error: err.message }); }
   }
-
   return (
-    <div className="card stack" style={{ gap: 14 }}>
-      <div className="row-between">
-        <div style={{ minWidth: 0 }}>
-          <h3>{b.name}</h3>
-          <a className="small muted" href={`https://${b.domain}/blog`} target="_blank" rel="noreferrer">{b.domain}</a>
-        </div>
-        <div className="row tiny">
-          <span className="chip">{b.waiting} waiting</span>
-          <span className="chip">{b.writing} writing</span>
-          <span className="chip">{b.ideas_ready} ideas</span>
-          {b.rewrites_left > 0 && <span className="chip chip-blue">{b.rewrites_left} rewrites left</span>}
-        </div>
+    <div className="field">
+      <label className="label" htmlFor={`k-${b.slug}`}>Product Knowledge Source</label>
+      <div className="row" style={{ flexWrap: 'nowrap' }}>
+        <input id={`k-${b.slug}`} className="input" placeholder="https:// link to the official knowledge (optional)" value={url}
+          onChange={e => setUrl(e.target.value)} onBlur={() => { if (url !== (b.knowledge_url || '')) save({ knowledge_url: url }); }} />
+        <button className="btn btn-sm" onClick={checkKb} disabled={!b.knowledge_url}>Check</button>
       </div>
-
-      <div className="grid grid-2" style={{ gap: 12 }}>
-        <div className="field">
-          <span className="label">Autopilot</span>
-          <Seg value={form.active} onChange={set('active')} choices={[{ value: true, label: 'On' }, { value: false, label: 'Off' }]} />
-        </div>
-        <div className="field">
-          <span className="label">Let AI Pick Topics</span>
-          <Seg value={form.allow_ai_topics} onChange={set('allow_ai_topics')} choices={[{ value: true, label: 'Yes' }, { value: false, label: 'Only My Ideas' }]} />
-        </div>
-        <div className="field">
-          <label className="label" htmlFor={`w-${b.slug}`}>Max Drafts Waiting For You</label>
-          <input id={`w-${b.slug}`} className="input input-num" type="number" min={0} max={20} value={form.max_waiting_review} onChange={e => set('max_waiting_review')(e.target.value)} />
-        </div>
-        <div className="field">
-          <label className="label" htmlFor={`m-${b.slug}`}>Max New Drafts Per 30 Days</label>
-          <input id={`m-${b.slug}`} className="input input-num" type="number" min={0} max={60} value={form.max_posts_per_month} onChange={e => set('max_posts_per_month')(e.target.value)} />
-        </div>
-      </div>
-
-      {b.kind === 'local_service' ? <LocalKnowledge b={b} setToast={setToast} /> : (
-      <div className="field">
-        <label className="label" htmlFor={`k-${b.slug}`}>Product Knowledge Source</label>
-        <div className="row" style={{ flexWrap: 'nowrap' }}>
-          <input id={`k-${b.slug}`} className="input" placeholder="https:// link to the official knowledge (optional)" value={form.knowledge_url} onChange={e => set('knowledge_url')(e.target.value)} />
-          <button className="btn btn-sm" onClick={checkKb} disabled={!b.knowledge_url}>Check</button>
-        </div>
-        <div className="tiny muted" style={{ marginTop: 6 }}>
-          {kb === 'checking' ? 'Checking...' :
-            kb ? (kb.connected ? <span className="good">Connected, {Math.round(kb.chars / 1000)}k characters of product facts.</span> : <span className="bad">{kb.error || 'Not reachable right now.'}</span>) :
-            b.knowledge_url ? 'Every draft is written and fact-checked against this.' : 'No source. Drafts use the brand kit for product facts.'}
-        </div>
-      </div>
-      )}
-
-      <div className="row-between">
-        <span className="tiny muted">{b.started_30d} drafts started in the last 30 days</span>
-        <button className="btn btn-primary btn-sm" disabled={!dirty || saving} onClick={save}>{saving ? 'Saving...' : 'Save'}</button>
+      <div className="tiny muted" style={{ marginTop: 6 }}>
+        {kb === 'checking' ? 'Checking...' :
+          kb ? (kb.connected ? <span className="good">Connected, {Math.round(kb.chars / 1000)}k characters of product facts.</span> : <span className="bad">{kb.error || 'Not reachable right now.'}</span>) :
+          b.knowledge_url ? 'Every draft is written and fact-checked against this.' : 'No source. Drafts use the brand kit for product facts.'}
       </div>
     </div>
   );
+}
+
+// One steady color per business, used on the business bar and its tiles.
+const BIZ_COLORS = ['#0e9f6e', '#1d4ed8', '#b45309', '#7c3aed', '#be123c', '#0f766e', '#a16207', '#4338ca'];
+function bizColor(businesses, slug) {
+  const i = [...businesses].map(b => b.slug).sort().indexOf(slug);
+  return BIZ_COLORS[(i < 0 ? 0 : i) % BIZ_COLORS.length];
+}
+
+function fmtRun(date, timezone) {
+  const tz = TIMEZONES.find(t => t.value === timezone);
+  const s = new Intl.DateTimeFormat('en-US', { timeZone: timezone || 'America/New_York', weekday: 'short', hour: 'numeric' }).format(date);
+  return `${s}${tz ? ` ${tz.label}` : ''}`;
+}
+
+function runLabel(result) {
+  if (!result) return 'nothing to do';
+  if (/^error/.test(result)) return result.slice(0, 90);
+  const map = { publish_approved: 'published an approved post', research: 'started a new draft', rewrite_research: 'started a rewrite', step_1: 'wrote a draft', step_2: 'checked a draft', step_3: 'fixed a draft', no_new_draft: 'no room for a new draft', planned_topics: 'planned new topics', topic_skipped: 'skipped a topic', paused: 'autopilot off', idle: 'nothing to do' };
+  const parts = String(result).split(',').map(x => x.replace(/:error$/, ' (error)')).map(x => map[x] || x);
+  return [...new Set(parts)].join(', ');
 }
 
 

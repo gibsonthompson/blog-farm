@@ -13,7 +13,7 @@ function parse(text) { try { return JSON.parse(text || ''); } catch { return {};
  */
 export async function GET() {
   const { data: businesses } = await supabase.from('blog_businesses')
-    .select('id, slug, name, domain, active, publish_mode, blog_file_prefix, knowledge_url, max_waiting_review, max_posts_per_month, allow_ai_topics, kind, market')
+    .select('id, slug, name, domain, active, publish_mode, blog_file_prefix, knowledge_url, max_waiting_review, max_posts_per_month, allow_ai_topics, kind, market, run_hours, run_days, timezone, short_name')
     .order('name');
   const bizById = new Map((businesses || []).map(b => [b.id, b]));
 
@@ -86,14 +86,28 @@ export async function GET() {
   const { data: ideas } = await supabase.from('blog_content_queue')
     .select('business_id, status, rewrite_post_id').in('status', ['pending', 'queued']);
 
+  // Latest autopilot run per business (seo and knowledge jobs log here too).
+  const { data: runs } = await supabase.from('blog_cron_logs')
+    .select('business_slug, result, error, created_at')
+    .gte('created_at', new Date(Date.now() - 7 * 864e5).toISOString())
+    .order('created_at', { ascending: false }).limit(400);
+  const lastRun = new Map();
+  for (const r of runs || []) {
+    if (lastRun.has(r.business_slug)) continue;
+    if (/^(seo-|knowledge)/.test(r.result || '') || /^seo-/.test(r.error || '')) continue;
+    lastRun.set(r.business_slug, r);
+  }
+
   const bizRows = (businesses || []).map(b => ({
+    last_run_at: lastRun.get(b.slug)?.created_at || null,
+    last_run_result: lastRun.get(b.slug)?.error ? `error: ${lastRun.get(b.slug).error}` : (lastRun.get(b.slug)?.result || null),
     ...b,
     waiting: review.filter(r => r.business?.slug === b.slug).length,
     writing: inProgress.filter(r => r.business?.slug === b.slug).length,
     started_30d: (recent || []).filter(r => r.business_id === b.id).length,
     ideas_ready: (ideas || []).filter(i => i.business_id === b.id && i.status === 'pending' && !i.rewrite_post_id).length,
-    rewrites_left: (ideas || []).filter(i => i.business_id === b.id && i.status === 'pending' && i.rewrite_post_id).length,
-    ideas_suggested: (ideas || []).filter(i => i.business_id === b.id && i.status === 'queued').length,
+    rewrites_left: (ideas || []).filter(i => i.business_id === b.id && i.rewrite_post_id).length,
+    ideas_suggested: (ideas || []).filter(i => i.business_id === b.id && i.status === 'queued' && !i.rewrite_post_id).length,
   }));
 
   return NextResponse.json({
