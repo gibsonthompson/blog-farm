@@ -84,14 +84,15 @@ export async function GET() {
     .select('business_id, status, created_at').gte('created_at', monthAgo)
     .not('status', 'in', '(archived,rejected)');
   const { data: ideas } = await supabase.from('blog_content_queue')
-    .select('business_id, status').in('status', ['pending', 'queued']);
+    .select('business_id, status, rewrite_post_id').in('status', ['pending', 'queued']);
 
   const bizRows = (businesses || []).map(b => ({
     ...b,
     waiting: review.filter(r => r.business?.slug === b.slug).length,
     writing: inProgress.filter(r => r.business?.slug === b.slug).length,
     started_30d: (recent || []).filter(r => r.business_id === b.id).length,
-    ideas_ready: (ideas || []).filter(i => i.business_id === b.id && i.status === 'pending').length,
+    ideas_ready: (ideas || []).filter(i => i.business_id === b.id && i.status === 'pending' && !i.rewrite_post_id).length,
+    rewrites_left: (ideas || []).filter(i => i.business_id === b.id && i.status === 'pending' && i.rewrite_post_id).length,
     ideas_suggested: (ideas || []).filter(i => i.business_id === b.id && i.status === 'queued').length,
   }));
 

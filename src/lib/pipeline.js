@@ -55,6 +55,77 @@ async function logStep(postId, step, status, details, ms) {
 //  START: topic -> research -> draft row
 // ─────────────────────────────────────────────────────────
 
+// The address a draft will be live at: its own slug, or for a rewrite the
+// slug of the post it replaces (the draft row carries a temporary slug).
+export function liveSlugOf(post) {
+  return post?.rewrite_of ? String(post.slug || '').replace(/--rewrite-[a-z0-9]+$/, '') : post?.slug;
+}
+
+// Plain text of a post, for the rewrite prompt.
+function postText(html) {
+  return String(html || '')
+    .replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ')
+    .replace(/<h([2-4])[^>]*>/gi, (_, n) => `\n${'#'.repeat(Number(n))} `)
+    .replace(/<li[^>]*>/gi, '\n- ')
+    .replace(/<\/(p|div|li|tr|h[2-4])>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#0?39;/g, "'")
+    .replace(/[ \t]+/g, ' ').replace(/\n\s*\n+/g, '\n').trim();
+}
+
+/**
+ * startRewrite(postId, { notes, queueId })
+ * A fresh, researched rewrite of a post that is already live. The draft goes
+ * through the normal write, check and fix steps and the owner's review. On
+ * approval it replaces the live post's content at the same address (publish.js);
+ * the address, publish date and inbound links stay the same.
+ */
+export async function startRewrite(postId, opts = {}) {
+  const { notes = '', queueId = null } = opts;
+  const { data: orig } = await supabase.from('blog_generated_posts').select('*').eq('id', postId).single();
+  if (!orig) throw new Error('The post to rewrite was not found');
+  if (orig.status !== 'published') return { blocked: true, reason: `"${orig.title}" is not live (${orig.status}), so there is nothing to rewrite.` };
+  const { data: open } = await supabase.from('blog_generated_posts').select('id, status')
+    .eq('rewrite_of', orig.id).in('status', ['pending', 'awaiting_review', 'revision_needed', 'approved']).limit(1).maybeSingle();
+  if (open) return { blocked: true, reason: `"${orig.title}" already has a rewrite in progress.` };
+
+  const { data: biz } = await supabase.from('blog_businesses').select('*').eq('id', orig.business_id).single();
+  const { data: brandKit } = await supabase.from('blog_brand_kits').select('*').eq('business_id', biz.id).maybeSingle();
+
+  const t0 = Date.now();
+  const keyword = orig.primary_keyword || orig.title;
+  const rewriteNotes = [
+    `This is a rewrite of a live post ("${orig.title}"). Check every claim the current version makes: find a source for each local fact, rule, rebate, fee and market price it states, and list the ones you cannot confirm under unverified.`,
+    notes,
+  ].filter(Boolean).join(' ');
+  const research = await runResearch(keyword, orig.category || 'guide', biz, brandKit, rewriteNotes);
+
+  const draftSlug = `${orig.slug}--rewrite-${Date.now().toString(36)}`;
+  const { data: post, error } = await supabase.from('blog_generated_posts').insert({
+    business_id: biz.id,
+    title: orig.title,
+    slug: draftSlug,
+    primary_keyword: keyword,
+    category: orig.category,
+    cluster: orig.cluster,
+    html_content: '',
+    status: 'pending',
+    pipeline_step: 1,
+    origin: 'rewrite',
+    rewrite_of: orig.id,
+    generation_prompt: JSON.stringify({
+      research, targetKeyword: keyword, postType: orig.category || 'guide', notes, queueId,
+      rewrite: { id: orig.id, slug: orig.slug, title: orig.title, text: postText(orig.html_content).slice(0, 30000) },
+    }),
+    word_count: 0,
+  }).select().single();
+  if (error) throw new Error(`Could not save the rewrite: ${error.message}`);
+
+  if (queueId) await supabase.from('blog_content_queue').update({ status: 'generating', generated_post_id: post.id }).eq('id', queueId);
+  await logStep(post.id, 'research', 'success', { rewrite_of: orig.slug, stats: (research.verified_statistics || []).length, unverified: (research.unverified || []).length }, Date.now() - t0);
+  return { post };
+}
+
 /**
  * startDraft(businessSlug, { keyword, postType, notes, titleSuggestion, queueId, origin, force })
  * Returns { post } or { blocked: true, reason, conflicts }.
@@ -173,13 +244,14 @@ async function stepWrite(post, biz) {
   const ctx = await loadBusinessContext(biz.slug);
   const output = await writeContent({
     biz: ctx.business, brandKit: ctx.brandKit,
-    existingPosts: ctx.linkablePosts.filter(p => p.slug !== post.slug),
+    existingPosts: ctx.linkablePosts.filter(p => p.slug !== liveSlugOf(post)),
     referencePosts: ctx.referencePosts,
     research: prompt.research || {},
     postType: prompt.postType || post.category,
     targetKeyword: prompt.targetKeyword || post.primary_keyword,
     notes: prompt.notes || '',
     titleSuggestion: prompt.titleSuggestion || null,
+    rewrite: prompt.rewrite || null,
   });
   if (!output || output.length < 1500 || !/<content>/i.test(output)) throw new Error('The writer returned an incomplete draft');
 
@@ -274,7 +346,7 @@ async function stepFix(post, biz) {
 
   const revised = await reviseContent({
     biz: ctx.business, brandKit: ctx.brandKit,
-    existingPosts: ctx.linkablePosts.filter(p => p.slug !== post.slug),
+    existingPosts: ctx.linkablePosts.filter(p => p.slug !== liveSlugOf(post)),
     source: post.source_content || post.html_content,
     instructions: post.pending_instructions || '',
     // Owner revisions also carry the editor's fact fixes, so nothing wrong survives.
@@ -368,14 +440,15 @@ export function seoHardChecks(html, metadata, limits) {
 // What the local-business checks need: the website text (prices, phone), the
 // other businesses in the same market (never mention them or use their
 // number), and this site's other titles (no repeated title template).
-async function localContext(biz, excludeId = null) {
+async function localContext(biz, excludeIds = []) {
   if (biz.kind !== 'local_service') return {};
   const knowledgeText = await getKnowledge(biz).catch(() => null);
   const siblings = biz.market
     ? ((await supabase.from('blog_businesses').select('id, name, domain, phone').eq('market', biz.market).neq('id', biz.id)).data || [])
     : [];
   let q = supabase.from('blog_generated_posts').select('title').eq('business_id', biz.id).in('status', ['published', 'awaiting_review', 'revision_needed', 'approved']);
-  if (excludeId) q = q.neq('id', excludeId);
+  const skip = [].concat(excludeIds || []).filter(Boolean);
+  if (skip.length) q = q.not('id', 'in', `(${skip.join(',')})`);
   const { data: titles } = await q;
   return { knowledgeText, phone: biz.phone, siblings, existingTitles: (titles || []).map(t => t.title) };
 }
@@ -430,13 +503,14 @@ async function prepareForSite(source, post, biz) {
     const live = await liveSlugs(biz);
     const dead = [];
     html = html.replace(/<a\s+([^>]*?)href="(?:https?:\/\/(?:www\.)?[^"/]*)?\/blog\/([a-z0-9-]+)\/?"([^>]*)>([\s\S]*?)<\/a>/gi, (all, pre, slug, post_, text) => {
+      if (post.rewrite_of && slug === liveSlugOf(post)) return text; // a rewrite never links to itself
       if (slug === post.slug || live.has(slug)) return all;
       dead.push(slug);
       return text;
     });
     if (dead.length) warnings.push(`Removed links to posts that are not live: ${[...new Set(dead)].join(', ')}`);
     if (metadata._unparsed) errors.push('The metadata block (title, description) could not be read; rewrite it as valid JSON');
-    const check = validateNextjsPost(html, metadata, biz, await localContext(biz, post.id).catch(() => ({})));
+    const check = validateNextjsPost(html, metadata, biz, await localContext(biz, [post.id, post.rewrite_of].filter(Boolean)).catch(() => ({})));
     errors.push(...check.errors);
     warnings.push(...check.warnings);
   } else {
@@ -454,7 +528,8 @@ async function prepareForSite(source, post, biz) {
   // through the automatic fix step before Gibson sees it.
   errors.push(...seoHardChecks(html, metadata, limitsFrom(await latestRulebook().catch(() => null))));
 
-  try {
+  // A rewrite replaces its own post, so it is not checked for overlap with it.
+  if (!post.rewrite_of) try {
     const dup = await validatePostUniqueness(biz.id, metadata.title, metadata.primary_keyword || post.primary_keyword, slug, { excludeId: post.id });
     if (dup && dup.safe === false) warnings.push(`Possible overlap with an existing post: ${dup.reason}`);
   } catch { /* dedup is advisory here */ }

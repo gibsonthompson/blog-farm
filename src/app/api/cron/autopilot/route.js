@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 import { recommendNextPosts } from '@/lib/content-strategist.js';
-import { startDraft, runNextStep, STEP_SECONDS } from '@/lib/pipeline.js';
+import { startDraft, startRewrite, runNextStep, STEP_SECONDS } from '@/lib/pipeline.js';
 import { publishPost } from '@/lib/publish.js';
 import { planLocalTopics } from '@/lib/local-topics.js';
 import supabase from '@/lib/supabase.js';
@@ -113,14 +113,16 @@ export async function GET(request) {
       if (topic?.planned !== undefined) { steps.push({ step: 'planned_topics', ...topic }); break; }
       if (!topic) { steps.push({ step: 'no_new_draft', reason: 'No topic available' }); break; }
 
-      const res = await startDraft(biz.slug, { ...topic, origin: 'autopilot' });
+      const res = topic.rewritePostId
+        ? await startRewrite(topic.rewritePostId, { notes: topic.notes, queueId: topic.queueId })
+        : await startDraft(biz.slug, { ...topic, origin: 'autopilot' });
       started_new = true;
       if (res.blocked) {
         steps.push({ step: 'topic_skipped', keyword: topic.keyword, reason: res.reason });
         if (topic.queueId) await supabase.from('blog_content_queue').update({ status: 'skipped', notes: `Skipped: ${res.reason}` }).eq('id', topic.queueId);
         break;
       }
-      steps.push({ step: 'research', id: res.post.id, keyword: topic.keyword });
+      steps.push({ step: topic.rewritePostId ? 'rewrite_research' : 'research', id: res.post.id, keyword: topic.keyword });
     }
 
     cronLog.result = steps.length ? steps.map(s => s.error ? `${s.step}:error` : s.step).join(',').slice(0, 200) : 'idle';
@@ -148,7 +150,8 @@ async function hasRoom(biz) {
   const { count: recent } = await supabase.from('blog_generated_posts')
     .select('id', { count: 'exact', head: true })
     .eq('business_id', biz.id).gte('created_at', since)
-    .not('status', 'in', '(archived,rejected)');
+    .not('status', 'in', '(archived,rejected)')
+    .or('origin.is.null,origin.neq.rewrite'); // rewrites of live posts do not count as new posts
   if ((recent || 0) >= perMonth) return { ok: false, reason: `${recent} drafts started in the last 30 days (limit ${perMonth})` };
 
   return { ok: true };
@@ -158,8 +161,17 @@ async function hasRoom(biz) {
 async function nextTopic(biz) {
   const today = new Date().toISOString().split('T')[0];
   const local = biz.kind === 'local_service';
+
+  // Rewrites of live posts come first and run as their own pass: while any are
+  // queued, no new topics start.
+  const { data: rw } = await supabase.from('blog_content_queue')
+    .select('*').eq('business_id', biz.id).eq('status', 'pending').not('rewrite_post_id', 'is', null)
+    .order('priority', { ascending: false, nullsFirst: false }).order('created_at', { ascending: true })
+    .limit(1).maybeSingle();
+  if (rw) return { keyword: rw.target_keyword, rewritePostId: rw.rewrite_post_id, notes: rw.notes || '', queueId: rw.id };
+
   let q = supabase.from('blog_content_queue')
-    .select('*').eq('business_id', biz.id).eq('status', 'pending')
+    .select('*').eq('business_id', biz.id).eq('status', 'pending').is('rewrite_post_id', null)
     .or(`scheduled_date.is.null,scheduled_date.lte.${today}`);
   // Local businesses: the planner ranks its topics, so the best one goes first.
   if (local) q = q.order('priority', { ascending: false, nullsFirst: false });

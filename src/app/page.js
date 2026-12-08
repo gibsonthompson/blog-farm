@@ -131,6 +131,7 @@ function ReviewTab({ rows }) {
         <a key={r.id} href={`/review/${r.id}`} className="card stack" style={{ textDecoration: 'none', gap: 10 }}>
           <div className="row">
             {r.business && <span className="chip">{r.business.name}</span>}
+            {r.origin === 'rewrite' && <span className="chip chip-blue">Rewrite</span>}
             {r.status === 'revision_needed'
               ? <span className="chip chip-amber"><span className="dot" />Needs A Look</span>
               : r.status === 'approved'
@@ -435,6 +436,7 @@ function BusinessCard({ b, reload, setToast }) {
           <span className="chip">{b.waiting} waiting</span>
           <span className="chip">{b.writing} writing</span>
           <span className="chip">{b.ideas_ready} ideas</span>
+          {b.rewrites_left > 0 && <span className="chip chip-blue">{b.rewrites_left} rewrites left</span>}
         </div>
       </div>
 

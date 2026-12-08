@@ -22,7 +22,13 @@ export async function GET(request) {
   const qc = parse(post.qc_notes);
   const research = parse(post.generation_prompt).research || {};
   const biz = post.blog_businesses;
-  const liveUrl = biz.publish_mode === 'nextjs'
+  // A rewrite replaces a live post: it goes live at that post's address.
+  let rewriteOf = null;
+  if (post.rewrite_of) {
+    const { data: orig } = await supabase.from('blog_generated_posts').select('id, slug, title, publish_date, word_count').eq('id', post.rewrite_of).maybeSingle();
+    if (orig) rewriteOf = { ...orig, url: `https://${biz.domain}/blog/${orig.slug}` };
+  }
+  const liveUrl = rewriteOf ? rewriteOf.url : biz.publish_mode === 'nextjs'
     ? `https://${biz.domain}/blog/${post.slug}`
     : `https://${biz.domain}/${biz.blog_file_prefix || 'blog-'}${post.slug}`;
 
@@ -37,6 +43,7 @@ export async function GET(request) {
     },
     business: { slug: biz.slug, name: biz.name, domain: biz.domain, publish_mode: biz.publish_mode },
     liveUrl,
+    rewriteOf,
     review: {
       verdict: qc.verdict || null,
       summary: qc.summary || '',

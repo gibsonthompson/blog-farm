@@ -136,6 +136,60 @@ export async function publishPost(postId, opts = {}) {
       }
     } catch (err) { results.errors.push({ step: 'rss_feed', error: err.message }); }
 
+  // ─── REWRITE OF A LIVE POST (nextjs) ──────────────────────────────────────
+  // The approved rewrite replaces the live post's content at the same address.
+  // The address, publish date and links to it stay; the draft row is archived.
+  } else if (publishMode === 'nextjs' && post.rewrite_of) {
+    try {
+      const { data: orig } = await supabase.from('blog_generated_posts').select('*').eq('id', post.rewrite_of).single();
+      if (!orig) throw new Error('The live post this rewrite replaces no longer exists');
+      const now = new Date().toISOString();
+      const { error: upErr } = await supabase.from('blog_generated_posts').update({
+        title: post.title,
+        meta_description: post.meta_description,
+        excerpt: post.excerpt,
+        html_content: post.html_content,
+        source_content: post.source_content,
+        word_count: post.word_count,
+        secondary_keywords: post.secondary_keywords,
+        read_time: post.read_time,
+        emoji: post.emoji,
+        qc_score: post.qc_score,
+        qc_notes: post.qc_notes,
+        qc_passed: post.qc_passed,
+        validation: post.validation,
+        review_notes: [orig.review_notes, `[${today}] Rewritten and re-approved.`].filter(Boolean).join('\n'),
+        status: 'published',
+        updated_at: now,
+      }).eq('id', orig.id);
+      if (upErr) throw new Error(upErr.message);
+      await supabase.from('blog_generated_posts').update({
+        status: 'archived', reviewed_at: now, updated_at: now,
+        review_notes: [post.review_notes, `[${today}] Approved and published as the new version of /blog/${orig.slug}.`].filter(Boolean).join('\n'),
+      }).eq('id', postId);
+      await supabase.from('blog_existing_posts').update({
+        title: post.title, meta_description: post.meta_description, secondary_keywords: post.secondary_keywords,
+        word_count: post.word_count, last_refreshed: now,
+      }).eq('business_id', biz.id).eq('slug', orig.slug);
+      results.steps.push({ step: 'rewrite_replaced', status: 'success', slug: orig.slug });
+      post.slug = orig.slug; // search engine pings below use the live address
+
+      if (biz.revalidate_url) {
+        try {
+          const res = await fetch(biz.revalidate_url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ secret: process.env.REVALIDATION_SECRET, slug: orig.slug }),
+          });
+          results.steps.push({ step: 'isr_revalidation', status: res.ok ? 'success' : `http_${res.status}` });
+        } catch (err) { results.errors.push({ step: 'isr_revalidation', error: err.message }); }
+      }
+    } catch (err) {
+      results.errors.push({ step: 'rewrite_publish', error: err.message });
+      await logStep(postId, 'publish', 'error', { error: err.message }, Date.now() - startTime);
+      throw err;
+    }
+
   // ─── NEXTJS MODE (VoiceAI Connect) ────────────────────────────────────────
   } else if (publishMode === 'nextjs') {
     const blogUrl = `https://${biz.domain}/blog/${post.slug}`;

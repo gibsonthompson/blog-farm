@@ -109,9 +109,15 @@ export default function ReviewPage({ params }) {
         <BackLink />
         <span className="chip">{business.name}</span>
         <StatusChip status={post.status} />
+        {data.rewriteOf && <span className="chip chip-blue">Rewrite</span>}
         <span className="tiny muted">{post.word_count ? `${post.word_count.toLocaleString()} words, ` : ''}created {timeAgo(post.created_at)}{post.revision_count ? `, revised ${post.revision_count}x` : ''}</span>
       </div>
 
+      {data.rewriteOf && !done && (
+        <div className="notice notice-em" style={{ marginBottom: 14 }}>
+          <b>Rewrite of a live post.</b> Approving replaces <a href={data.rewriteOf.url} target="_blank" rel="noreferrer">{data.rewriteOf.title}</a> at the same address. Open the link to compare with what is live now.
+        </div>
+      )}
       {done?.kind === 'published' && (
         <div className="notice notice-em" style={{ marginBottom: 14 }}>
           <b>Published.</b> It is live at <a href={done.url} target="_blank" rel="noreferrer">{done.url}</a>

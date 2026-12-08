@@ -29,6 +29,7 @@ export async function GET(request) {
   const { data } = await supabase.from('blog_content_queue')
     .select('id, target_keyword, post_type, title_suggestion, notes, status, created_at, generated_post_id')
     .eq('business_id', biz.id)
+    .is('rewrite_post_id', null) // rewrites of live posts have their own pass, not the Ideas list
     .in('status', ['pending', 'queued', 'generating', 'in_review'])
     .order('created_at', { ascending: true });
   return NextResponse.json({ ideas: data || [] });

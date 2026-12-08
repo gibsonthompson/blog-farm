@@ -267,7 +267,7 @@ ${local ? 'Aim for roughly 900 to 1,600 words.' : 'Aim for roughly 1,200 to 2,20
  * Returns the raw "<metadata>...</metadata><content>...</content>" output.
  */
 export async function writeContent(opts) {
-  const { biz, brandKit, existingPosts = [], referencePosts = [], research = {}, postType, targetKeyword, notes = '', titleSuggestion = null } = opts;
+  const { biz, brandKit, existingPosts = [], referencePosts = [], research = {}, postType, targetKeyword, notes = '', titleSuggestion = null, rewrite = null } = opts;
   const companyName = biz?.name || 'the company';
   const author = authorFor(brandKit, companyName);
   const links = linkFormat(biz);
@@ -350,7 +350,22 @@ ${serviceLinks}
 
 ${styleExamples(referencePosts)}
 
-<assignment>
+${rewrite ? `<rewrite>
+This post replaces one that is already live at /blog/${rewrite.slug} ("${rewrite.title}"). Google already knows that address, so keep the same topic and answer the same search ("${targetKeyword}"), but write it fresh and better.
+
+The current version was written without these rules and is not trusted. Treat it as a list of topics to consider, never as a source:
+- Keep a point only if it is correct and useful for this reader. Every fact about ${companyName} must match the business knowledge; every price, local fact, rule, rebate or fee must be in <research> with its link, or be removed or said generally without the number.
+- Drop the invented parts: made-up price ranges, temperatures, elevations, soil series, "what I see in the field" stories, and anything that contradicts the business knowledge.
+- Give it a new plain title (no year, no "Keyword: The X Problem"), and a new meta description.
+- Keep it focused, and shorter than the old version if the old one was padded.
+- Do not link to /blog/${rewrite.slug} (that is this post).
+
+<current_live_version>
+${rewrite.text}
+</current_live_version>
+</rewrite>
+
+` : ''}<assignment>
 Topic / search phrase: "${targetKeyword}"
 ${titleSuggestion ? `Working title (improve it if you can): ${titleSuggestion}\n` : ''}Post type: ${postType}. ${postTypeGuidance(postType, companyName)}
 Author byline: ${author.name}${author.isOrg ? ' (organization)' : ''}.
